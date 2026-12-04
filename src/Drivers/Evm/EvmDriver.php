@@ -4,6 +4,7 @@ namespace BlockchainSdk\Drivers\Evm;
 
 use BlockchainSdk\Contracts\NetworkDriverInterface;
 use BlockchainSdk\Crypto\Decimal;
+use BlockchainSdk\Crypto\Keccak;
 use BlockchainSdk\DTOs\Keypair;
 use BlockchainSdk\DTOs\TokenBalance;
 use BlockchainSdk\DTOs\TransactionReceipt;
@@ -98,66 +99,36 @@ class EvmDriver implements NetworkDriverInterface
 
     public function getNextNonce(string $address): int
     {
-        $addressKey = strtolower(EvmTransactionSigner::strip0x($address));
-        $cacheKey = "blockchainsdk_nonce_{$this->chainId}_{$addressKey}";
-
-        // 1. Laravel Multi-Worker / Multi-Server Environment: Atomic Cache Lock
-        if (class_exists(Cache::class)) {
-            try {
-                return Cache::lock("lock_{$cacheKey}", 5)->block(5, function () use ($address, $cacheKey) {
-                    $res = $this->rpc->call('eth_getTransactionCount', [$address, 'pending']);
-                    $onChainNonce = hexdec($res['result'] ?? '0x0');
-                    $cachedNonce = (int) Cache::get($cacheKey, -1);
-                    $nextNonce = max($onChainNonce, $cachedNonce + 1);
-
-                    Cache::put($cacheKey, $nextNonce, 300);
-
-                    return $nextNonce;
-                });
-            } catch (\Throwable $e) {
-                // Fallback to native OS lock
-            }
+        $response = $this->rpc->call('eth_getTransactionCount', [$address, 'pending']);
+        $nonce = $response['result'] ?? null;
+        if (! is_string($nonce) || ! preg_match('/^0x[0-9a-f]+$/i', $nonce)) {
+            throw new \RuntimeException('The RPC did not return a valid pending nonce.');
         }
 
-        // 2. Plain PHP Multi-Process Environment: Native OS File Lock (flock)
-        $lockFilePath = sys_get_temp_dir().DIRECTORY_SEPARATOR.'blockchainsdk_nonce_'.md5($cacheKey).'.lock';
-        $fp = @fopen($lockFilePath, 'c+');
-        if ($fp && @flock($fp, LOCK_EX)) {
-            try {
-                $res = $this->rpc->call('eth_getTransactionCount', [$address, 'pending']);
-                $onChainNonce = hexdec($res['result'] ?? '0x0');
+        return (int) hexdec($nonce);
+    }
 
-                $storedNonce = -1;
-                rewind($fp);
-                $content = stream_get_contents($fp);
-                if ($content !== false && $content !== '') {
-                    $storedNonce = (int) trim($content);
-                }
-
-                $nextNonce = max($onChainNonce, $storedNonce + 1);
-
-                ftruncate($fp, 0);
-                rewind($fp);
-                fwrite($fp, (string) $nextNonce);
-                fflush($fp);
-                flock($fp, LOCK_UN);
-                fclose($fp);
-
-                return $nextNonce;
-            } catch (\Throwable $e) {
-                @flock($fp, LOCK_UN);
-                @fclose($fp);
-            }
+    private function withSignerLock(string $address, callable $send): TransactionResult
+    {
+        $key = 'blockchainsdk_send_'.$this->chainId.'_'.strtolower($address);
+        if (class_exists(Cache::class) && Cache::getFacadeApplication() !== null) {
+            return Cache::lock($key, max(120, 40 * count($this->config['rpc_nodes'] ?? [])))->block(15, $send);
         }
 
-        // 3. Fallback: Process-local static memory
-        $res = $this->rpc->call('eth_getTransactionCount', [$address, 'pending']);
-        $onChainNonce = hexdec($res['result'] ?? '0x0');
-        $localNonce = self::$allocatedNonces[$addressKey] ?? -1;
-        $nextNonce = max($onChainNonce, $localNonce + 1);
-        self::$allocatedNonces[$addressKey] = $nextNonce;
+        $file = fopen(sys_get_temp_dir().DIRECTORY_SEPARATOR.$key.'.lock', 'c+');
+        if ($file === false) {
+            throw new \RuntimeException('Could not open the EVM signer lock.');
+        }
 
-        return $nextNonce;
+        try {
+            if (! flock($file, LOCK_EX)) {
+                throw new \RuntimeException('Could not acquire the EVM signer lock.');
+            }
+
+            return $send();
+        } finally {
+            fclose($file);
+        }
     }
 
     private function resolveTokenDecimals(string $tokenContract): int
@@ -190,8 +161,6 @@ class EvmDriver implements NetworkDriverInterface
         $from = $this->generator->privateKeyToAddress($fromPrivateKey);
         $params['from_private_key'] = $fromPrivateKey;
         $params['private_key'] = $fromPrivateKey;
-
-        $params['nonce'] = $params['nonce'] ?? $this->getNextNonce($from);
 
         $gasPriceRes = $this->rpc->call('eth_gasPrice', []);
         $gasPriceWei = gmp_strval(gmp_init($gasPriceRes['result'] ?? '0x4a817c800', 16), 10);
@@ -241,9 +210,29 @@ class EvmDriver implements NetworkDriverInterface
 
         $params['chain_id'] = $this->chainId;
 
-        $signedRaw = $this->signer->signTransaction($params);
+        return $this->withSignerLock($from, function () use ($params, $from): TransactionResult {
+            $params['nonce'] = $params['nonce'] ?? $this->getNextNonce($from);
+            $signedRaw = $this->signer->signTransaction($params);
+            $result = $this->broadcastRawTransaction($signedRaw);
+            if ($result->success) {
+                return $result;
+            }
 
-        return $this->broadcastRawTransaction($signedRaw);
+            // A transport failure can occur after a node accepts the signed transaction.
+            $hash = '0x'.Keccak::hash(hex2bin(EvmTransactionSigner::strip0x($signedRaw)));
+            foreach (['eth_getTransactionByHash', 'eth_getTransactionReceipt'] as $method) {
+                try {
+                    $response = $this->rpc->call($method, [$hash]);
+                    if (is_array($response['result'] ?? null)) {
+                        return new TransactionResult(true, $hash, $signedRaw);
+                    }
+                } catch (\Throwable) {
+                    // The caller can use the signed transaction and hash to reconcile an unknown outcome.
+                }
+            }
+
+            return new TransactionResult(false, null, $signedRaw, $result->errorMessage, ['candidate_tx_hash' => $hash]);
+        });
     }
 
     public function sweep(string $fromPrivateKey, string $toAddress, ?string $tokenContract = null, ?string $amount = null): TransactionResult

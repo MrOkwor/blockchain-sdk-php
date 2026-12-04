@@ -127,18 +127,11 @@ class TronDriver implements NetworkDriverInterface
         $tokenContract = $params['token_contract'] ?? null;
 
         if ($tokenContract) {
-            $contractHex = bin2hex(Base58::decodeCheck($tokenContract));
             $decimals = (int) ($params['decimals'] ?? 6);
             $amountSun = (string) ($params['amount_raw'] ?? Decimal::toBaseUnit($params['amount'] ?? '0', $decimals));
-            $paramHex = str_pad(substr($toHex, 2), 64, '0', STR_PAD_LEFT).str_pad(gmp_strval(gmp_init($amountSun, 10), 16), 64, '0', STR_PAD_LEFT);
-
-            $txData = $this->rpc->post('wallet/triggersmartcontract', [
-                'owner_address' => $ownerHex,
-                'contract_address' => $contractHex,
-                'function_selector' => 'transfer(address,uint256)',
-                'parameter' => $paramHex,
-                'fee_limit' => 15000000,
-            ]);
+            $txData = $this->rpc->post('wallet/triggersmartcontract', $this->tokenTransferCall(
+                $ownerHex, $toHex, $tokenContract, $amountSun
+            ) + ['fee_limit' => (int) ($params['fee_limit'] ?? 15000000)]);
             $rawTx = $txData['transaction'] ?? [];
         } else {
             $amountSun = (int) ($params['amount_sun'] ?? Decimal::toBaseUnit($params['amount'] ?? '0', 6));
@@ -216,13 +209,84 @@ class TronDriver implements NetworkDriverInterface
 
     public function sweepTokenWithGasSponsorship(string $subWalletPrivateKey, string $masterGasPrivateKey, string $toVaultAddress, string $tokenContract, ?string $amount = null): TransactionResult
     {
-        $fromAddress = $this->generator->privateKeyToAddress($subWalletPrivateKey);
-        $fuelResult = $this->fuelSubWallet($masterGasPrivateKey, $fromAddress, $tokenContract);
-        if (! $fuelResult->success && empty($fuelResult->txHash)) {
-            return new TransactionResult(false, null, null, 'Failed to sponsor TRX fee: '.($fuelResult->errorMessage ?? 'Unknown error'));
-        }
+        try {
+            $from = $this->generator->privateKeyToAddress($subWalletPrivateKey);
+            $amount ??= $this->getBalance($from, $tokenContract)->balanceRaw;
+            if (bccomp($amount, '0', 0) <= 0) {
+                return new TransactionResult(false, null, null, 'No TRC-20 balance to sweep.');
+            }
 
-        return $this->sweep($subWalletPrivateKey, $toVaultAddress, $tokenContract, $amount);
+            $ownerHex = bin2hex(Base58::decodeCheck($from));
+            $toHex = bin2hex(Base58::decodeCheck($toVaultAddress));
+            $call = $this->tokenTransferCall($ownerHex, $toHex, $tokenContract, $amount);
+            $simulation = $this->rpc->post('wallet/triggerconstantcontract', $call);
+            $energy = (int) ($simulation['energy_used'] ?? 0);
+            $rawHex = $simulation['transaction']['raw_data_hex'] ?? '';
+            if (empty($simulation['result']['result']) || $energy <= 0 || $rawHex === '') {
+                return new TransactionResult(false, null, null, 'Could not simulate the TRC-20 sweep.');
+            }
+
+            $prices = array_column(
+                $this->rpc->get('wallet/getchainparameters')['chainParameter'] ?? [],
+                'value',
+                'key'
+            );
+            $energyPrice = (int) ($prices['getEnergyFee'] ?? 0);
+            $bandwidthPrice = (int) ($prices['getTransactionFee'] ?? 0);
+            if ($energyPrice <= 0 || $bandwidthPrice <= 0) {
+                return new TransactionResult(false, null, null, 'Could not load TRON resource prices.');
+            }
+
+            $resources = $this->rpc->post('wallet/getaccountresource', ['address' => $ownerHex]);
+            $availableEnergy = max(0, ($resources['EnergyLimit'] ?? 0) - ($resources['EnergyUsed'] ?? 0));
+            $stakedBandwidth = ($resources['NetLimit'] ?? 0) - ($resources['NetUsed'] ?? 0);
+            $freeBandwidth = ($resources['freeNetLimit'] ?? 0) - ($resources['freeNetUsed'] ?? 0);
+
+            $budgetedEnergy = (int) ceil($energy * 1.15);
+            $feeLimit = $budgetedEnergy * $energyPrice;
+            // Include the fee-limit field, transaction envelope, one signature and the execution result allowance.
+            $bandwidth = intdiv(strlen($rawHex), 2) + 145;
+            $bandwidthCost = max($stakedBandwidth, $freeBandwidth) >= $bandwidth ? 0 : $bandwidth * $bandwidthPrice;
+            $requiredSun = max(0, $budgetedEnergy - $availableEnergy) * $energyPrice + $bandwidthCost;
+            $shortfall = bcsub((string) $requiredSun, $this->getBalance($from)->balanceRaw, 0);
+
+            if (bccomp($shortfall, '0', 0) > 0) {
+                $funding = $this->sendTransaction([
+                    'from_private_key' => $masterGasPrivateKey,
+                    'to' => $from,
+                    'amount_sun' => $shortfall,
+                ]);
+                if (! $funding->success || ! $funding->txHash) {
+                    return new TransactionResult(false, null, null, 'Failed to sponsor TRX fee: '.($funding->errorMessage ?? 'Missing funding hash.'));
+                }
+
+                $receipt = $this->waitForTransactionReceipt($funding->txHash);
+                if (! $receipt instanceof TransactionReceipt || ! $receipt->isSuccessful) {
+                    return new TransactionResult(false, null, null, "TRX funding {$funding->txHash} has no successful receipt.");
+                }
+            }
+
+            return $this->sendTransaction([
+                'from_private_key' => $subWalletPrivateKey,
+                'to' => $toVaultAddress,
+                'token_contract' => $tokenContract,
+                'amount_raw' => $amount,
+                'fee_limit' => $feeLimit,
+            ]);
+        } catch (\Throwable $exception) {
+            return new TransactionResult(false, null, null, $exception->getMessage());
+        }
+    }
+
+    private function tokenTransferCall(string $ownerHex, string $toHex, string $tokenContract, string $amount): array
+    {
+        return [
+            'owner_address' => $ownerHex,
+            'contract_address' => bin2hex(Base58::decodeCheck($tokenContract)),
+            'function_selector' => 'transfer(address,uint256)',
+            'parameter' => str_pad(substr($toHex, 2), 64, '0', STR_PAD_LEFT)
+                .str_pad(gmp_strval(gmp_init($amount, 10), 16), 64, '0', STR_PAD_LEFT),
+        ];
     }
 
     public function broadcastRawTransaction(string $signedRawTx): TransactionResult
@@ -342,7 +406,7 @@ class TronDriver implements NetworkDriverInterface
             if (! empty($res['id'])) {
                 $feeSun = (string) ($res['fee'] ?? '0');
                 $blockNumber = (int) ($res['blockNumber'] ?? 0);
-                $contractResult = $res['receipt']['result'] ?? ($res['contractResult'][0] ?? 'SUCCESS');
+                $contractResult = $res['receipt']['result'] ?? $res['result'] ?? 'SUCCESS';
                 $isSuccessful = ($contractResult === 'SUCCESS');
 
                 return new TransactionReceipt(

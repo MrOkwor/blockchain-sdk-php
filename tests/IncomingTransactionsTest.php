@@ -54,6 +54,94 @@ class IncomingTransactionsTest extends TestCase
         $this->assertSame('a9059cbb'.str_pad(substr($recipient, 2), 64, '0', STR_PAD_LEFT).str_pad('f4240', 64, '0', STR_PAD_LEFT), $gasEstimate['data']);
     }
 
+    public function test_evm_reuses_the_pending_nonce_after_a_rejected_broadcast(): void
+    {
+        $broadcasts = [];
+        $rpc = $this->createMock(RpcClient::class);
+        $rpc->method('call')->willReturnCallback(function (string $method, array $params) use (&$broadcasts): array {
+            switch ($method) {
+                case 'eth_getTransactionCount':
+                    $this->assertSame('pending', $params[1]);
+
+                    return ['result' => '0x7'];
+                case 'eth_sendRawTransaction':
+                    $broadcasts[] = $params[0];
+                    if (count($broadcasts) === 1) {
+                        throw new \RuntimeException('Rejected by node');
+                    }
+
+                    return ['result' => '0xaccepted'];
+                case 'eth_gasPrice':
+                    return ['result' => '0x1'];
+                default:
+                    return ['result' => null];
+            }
+        });
+
+        $driver = new EvmDriver([]);
+        $this->injectRpc($driver, $rpc);
+        $params = [
+            'private_key' => '0x'.str_pad('1', 64, '0', STR_PAD_LEFT),
+            'to' => '0x2222222222222222222222222222222222222222',
+            'value' => '1',
+            'gas_limit' => 21000,
+        ];
+
+        $first = $driver->sendTransaction($params);
+        $this->assertFalse($first->success);
+        $this->assertArrayHasKey('candidate_tx_hash', $first->meta);
+        $this->assertTrue($driver->sendTransaction($params)->success);
+        $this->assertCount(2, $broadcasts);
+        $this->assertSame($broadcasts[0], $broadcasts[1]);
+    }
+
+    public function test_tron_sponsors_only_the_resource_shortfall_and_waits_for_funding(): void
+    {
+        $key = str_pad('1', 64, '0', STR_PAD_LEFT);
+        $address = Base58::encodeCheck(hex2bin('418840e6c55b9ada3265940315e6b7201a1d07f772'));
+        $rpc = $this->createMock(RpcClient::class);
+        $rpc->method('get')->with('wallet/getchainparameters')->willReturn(['chainParameter' => [
+            ['key' => 'getEnergyFee', 'value' => 100],
+            ['key' => 'getTransactionFee', 'value' => 1000],
+        ]]);
+        $rpc->method('post')->willReturnCallback(static fn (string $method): array => match ($method) {
+            'wallet/triggerconstantcontract' => [
+                'result' => ['result' => true], 'energy_used' => 10000,
+                'transaction' => ['raw_data_hex' => str_repeat('ab', 250)],
+            ],
+            'wallet/getaccountresource' => ['EnergyLimit' => 9000, 'freeNetLimit' => 600],
+        });
+
+        $driver = $this->getMockBuilder(TronDriver::class)
+            ->setConstructorArgs([[]])
+            ->onlyMethods(['getBalance', 'sendTransaction', 'waitForTransactionReceipt'])
+            ->getMock();
+        (new ReflectionProperty(TronDriver::class, 'rpc'))->setValue($driver, $rpc);
+        $driver->method('getBalance')->willReturn(new \BlockchainSdk\DTOs\TokenBalance('TRX', '100000', '0.1', 6));
+        $confirmed = false;
+        $driver->expects($this->once())->method('waitForTransactionReceipt')->with('funding')
+            ->willReturnCallback(static function () use (&$confirmed): \BlockchainSdk\DTOs\TransactionReceipt {
+                $confirmed = true;
+
+                return new \BlockchainSdk\DTOs\TransactionReceipt('funding', 1, '0', '1', true);
+            });
+        $driver->expects($this->exactly(2))->method('sendTransaction')
+            ->willReturnCallback(function (array $params) use (&$confirmed): \BlockchainSdk\DTOs\TransactionResult {
+                if (isset($params['amount_sun'])) {
+                    $this->assertSame('150000', $params['amount_sun']);
+
+                    return new \BlockchainSdk\DTOs\TransactionResult(true, 'funding');
+                }
+
+                $this->assertTrue($confirmed);
+                $this->assertSame(1150000, $params['fee_limit']);
+
+                return new \BlockchainSdk\DTOs\TransactionResult(true, 'sweep');
+            });
+
+        $this->assertSame('sweep', $driver->sweepTokenWithGasSponsorship($key, $key, $address, $address, '1000000')->txHash);
+    }
+
     public function test_tron_driver_detects_incoming_trc20_token_transfers(): void
     {
         $rpc = $this->createMock(RpcClient::class);

@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [v1.2.3] - 2026-12-04
+
+### Fixed
+
+- Sponsored TRC-20 sweeps simulate the transfer, budget for current energy and bandwidth costs, and fund the shortfall after accounting for available resources and TRX. The sweep waits for a successful funding receipt.
+- EVM sends serialize signing and broadcasting by chain and sender using the node's pending nonce. When a broadcast fails, the SDK checks the signed transaction's hash against the node and returns the candidate hash in result metadata if it remains unresolved.
+
+---
+
 ## [v1.2.2] - 2026-11-28
 
 ### Fixed
