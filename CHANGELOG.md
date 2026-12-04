@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [v1.2.3] - 2026-12-04
 
+### Added
+
+- TRON sponsored sweeps offer a pre-broadcast funding hook that supplies the signed transaction and its ID, allowing callers to persist and reconcile the exact funding attempt across worker restarts.
+
 ### Fixed
 
 - Sponsored TRC-20 sweeps simulate the transfer, budget for current energy and bandwidth costs, and fund the shortfall after accounting for available resources and TRX. The sweep waits for a successful funding receipt.

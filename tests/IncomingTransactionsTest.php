@@ -95,6 +95,42 @@ class IncomingTransactionsTest extends TestCase
         $this->assertSame($broadcasts[0], $broadcasts[1]);
     }
 
+    public function test_tron_records_signed_funding_before_broadcast(): void
+    {
+        $address = Base58::encodeCheck(hex2bin('418840e6c55b9ada3265940315e6b7201a1d07f772'));
+        $rawHex = '0a02abcd';
+        $hash = hash('sha256', hex2bin($rawHex));
+        $recorded = null;
+        $rpc = $this->createMock(RpcClient::class);
+        $rpc->expects($this->exactly(2))->method('post')
+            ->willReturnCallback(function (string $method, array $body) use (&$recorded, $rawHex, $hash): array {
+                if ($method === 'wallet/createtransaction') {
+                    return ['raw_data_hex' => $rawHex];
+                }
+
+                $this->assertSame('wallet/broadcasttransaction', $method);
+                $this->assertSame($recorded, $body);
+
+                return ['result' => true, 'txid' => $hash];
+            });
+
+        $driver = new TronDriver([]);
+        $this->injectRpc($driver, $rpc);
+        $result = $driver->sendTransaction([
+            'from_private_key' => str_pad('1', 64, '0', STR_PAD_LEFT),
+            'to' => $address,
+            'amount_sun' => '100',
+            'before_broadcast' => function (string $id, string $signed) use (&$recorded, $hash): void {
+                $this->assertSame($hash, $id);
+                $recorded = json_decode($signed, true, flags: JSON_THROW_ON_ERROR);
+                $this->assertNotEmpty($recorded['signature']);
+            },
+        ]);
+
+        $this->assertTrue($result->success);
+        $this->assertSame($hash, $result->txHash);
+    }
+
     public function test_tron_sponsors_only_the_resource_shortfall_and_waits_for_funding(): void
     {
         $key = str_pad('1', 64, '0', STR_PAD_LEFT);

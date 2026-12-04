@@ -152,6 +152,10 @@ class TronDriver implements NetworkDriverInterface
             'transaction_data' => $rawTx,
         ]);
 
+        if (isset($params['before_broadcast'])) {
+            $params['before_broadcast'](hash('sha256', hex2bin($rawTx['raw_data_hex'])), $signedJson);
+        }
+
         return $this->broadcastRawTransaction($signedJson);
     }
 
@@ -209,6 +213,33 @@ class TronDriver implements NetworkDriverInterface
 
     public function sweepTokenWithGasSponsorship(string $subWalletPrivateKey, string $masterGasPrivateKey, string $toVaultAddress, string $tokenContract, ?string $amount = null): TransactionResult
     {
+        return $this->sweepSponsoredToken($subWalletPrivateKey, $masterGasPrivateKey, $toVaultAddress, $tokenContract, $amount, null);
+    }
+
+    /**
+     * Persist the funding transaction ID and signed JSON before the SDK attempts to broadcast.
+     *
+     * @param callable(string, string): void $recordFunding
+     */
+    public function sweepTokenWithTrackedGasSponsorship(
+        string $subWalletPrivateKey,
+        string $masterGasPrivateKey,
+        string $toVaultAddress,
+        string $tokenContract,
+        callable $recordFunding,
+        ?string $amount = null,
+    ): TransactionResult {
+        return $this->sweepSponsoredToken($subWalletPrivateKey, $masterGasPrivateKey, $toVaultAddress, $tokenContract, $amount, $recordFunding);
+    }
+
+    private function sweepSponsoredToken(
+        string $subWalletPrivateKey,
+        string $masterGasPrivateKey,
+        string $toVaultAddress,
+        string $tokenContract,
+        ?string $amount,
+        ?callable $recordFunding,
+    ): TransactionResult {
         try {
             $from = $this->generator->privateKeyToAddress($subWalletPrivateKey);
             $amount ??= $this->getBalance($from, $tokenContract)->balanceRaw;
@@ -255,6 +286,7 @@ class TronDriver implements NetworkDriverInterface
                     'from_private_key' => $masterGasPrivateKey,
                     'to' => $from,
                     'amount_sun' => $shortfall,
+                    'before_broadcast' => $recordFunding,
                 ]);
                 if (! $funding->success || ! $funding->txHash) {
                     return new TransactionResult(false, null, null, 'Failed to sponsor TRX fee: '.($funding->errorMessage ?? 'Missing funding hash.'));
