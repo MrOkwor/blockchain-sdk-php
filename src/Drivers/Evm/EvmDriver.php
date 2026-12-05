@@ -15,6 +15,8 @@ use Illuminate\Support\Facades\Cache;
 
 class EvmDriver implements NetworkDriverInterface
 {
+    private const MAX_SWEEP_TOP_UPS = 2;
+
     private EvmWalletGenerator $generator;
 
     private EvmTransactionSigner $signer;
@@ -108,11 +110,11 @@ class EvmDriver implements NetworkDriverInterface
         return (int) hexdec($nonce);
     }
 
-    private function withSignerLock(string $address, callable $send): TransactionResult
+    private function withSignerLock(string $address, callable $send, string $scope = 'send'): TransactionResult
     {
-        $key = 'blockchainsdk_send_'.$this->chainId.'_'.strtolower($address);
+        $key = 'blockchainsdk_'.$scope.'_'.$this->chainId.'_'.strtolower($address);
         if (class_exists(Cache::class) && Cache::getFacadeApplication() !== null) {
-            return Cache::lock($key, max(120, 40 * count($this->config['rpc_nodes'] ?? [])))->block(15, $send);
+            return Cache::lock($key, max($scope === 'sweep' ? 600 : 120, 40 * count($this->config['rpc_nodes'] ?? [])))->block(15, $send);
         }
 
         $file = fopen(sys_get_temp_dir().DIRECTORY_SEPARATOR.$key.'.lock', 'c+');
@@ -162,9 +164,10 @@ class EvmDriver implements NetworkDriverInterface
         $params['from_private_key'] = $fromPrivateKey;
         $params['private_key'] = $fromPrivateKey;
 
-        $gasPriceRes = $this->rpc->call('eth_gasPrice', []);
-        $gasPriceWei = gmp_strval(gmp_init($gasPriceRes['result'] ?? '0x4a817c800', 16), 10);
-        $params['gas_price'] = $params['gas_price'] ?? $gasPriceWei;
+        if (! isset($params['gas_price'])) {
+            $gasPriceRes = $this->rpc->call('eth_gasPrice', []);
+            $params['gas_price'] = gmp_strval(gmp_init($gasPriceRes['result'] ?? '0x4a817c800', 16), 10);
+        }
 
         $tokenContract = $params['token_contract'] ?? null;
         if ($tokenContract && empty($params['data'])) {
@@ -211,15 +214,21 @@ class EvmDriver implements NetworkDriverInterface
         $params['chain_id'] = $this->chainId;
 
         return $this->withSignerLock($from, function () use ($params, $from): TransactionResult {
+            if (isset($params['before_sign'])) {
+                $params['before_sign']();
+            }
             $params['nonce'] = $params['nonce'] ?? $this->getNextNonce($from);
             $signedRaw = $this->signer->signTransaction($params);
+            if (isset($params['before_broadcast'])) {
+                $params['before_broadcast']($this->signedTransactionHash($signedRaw));
+            }
             $result = $this->broadcastRawTransaction($signedRaw);
             if ($result->success) {
                 return $result;
             }
 
             // A transport failure can occur after a node accepts the signed transaction.
-            $hash = '0x'.Keccak::hash(hex2bin(EvmTransactionSigner::strip0x($signedRaw)));
+            $hash = $this->signedTransactionHash($signedRaw);
             foreach (['eth_getTransactionByHash', 'eth_getTransactionReceipt'] as $method) {
                 try {
                     $response = $this->rpc->call($method, [$hash]);
@@ -238,31 +247,11 @@ class EvmDriver implements NetworkDriverInterface
     public function sweep(string $fromPrivateKey, string $toAddress, ?string $tokenContract = null, ?string $amount = null): TransactionResult
     {
         $from = $this->generator->privateKeyToAddress($fromPrivateKey);
-        $balance = $this->getBalance($from, $tokenContract);
-
         if ($tokenContract) {
-            $sweepAmount = $amount ?? $balance->balanceRaw;
-            if (str_contains((string) $sweepAmount, '.')) {
-                throw new \InvalidArgumentException(
-                    'sweep() amount must be an integer base unit string (wei). '.
-                    "Received \"{$sweepAmount}\". Use Decimal::toBaseUnit() to convert human-readable amounts."
-                );
-            }
-
-            if (bccomp($sweepAmount, '0') <= 0) {
-                return new TransactionResult(false, null, null, "No token balance found to sweep on {$from}.");
-            }
-
-            $data = EvmTransactionSigner::buildErc20TransferData($toAddress, $sweepAmount);
-
-            return $this->sendTransaction([
-                'from_private_key' => $fromPrivateKey,
-                'to' => $tokenContract,
-                'value' => '0',
-                'data' => $data,
-                'gas_limit' => 65000,
-            ]);
+            return $this->executeTokenSweep($from, $fromPrivateKey, $toAddress, $tokenContract, $amount, null);
         }
+
+        $balance = $this->getBalance($from);
 
         $gasPriceRes = $this->rpc->call('eth_gasPrice', []);
         $gasPriceWei = gmp_strval(gmp_init($gasPriceRes['result'] ?? '0x4a817c800', 16), 10);
@@ -312,8 +301,23 @@ class EvmDriver implements NetworkDriverInterface
         return 21000;
     }
 
-    public function estimateTokenTransferGasCost(?string $tokenContract = null): string
-    {
+    public function estimateTokenTransferGasCost(
+        ?string $tokenContract = null,
+        ?string $sender = null,
+        ?string $recipient = null,
+        ?string $amountRaw = null,
+    ): string {
+        if ($sender !== null || $recipient !== null || $amountRaw !== null) {
+            if ($tokenContract === null || $sender === null || $recipient === null || $amountRaw === null) {
+                throw new \InvalidArgumentException('An exact gas estimate requires the contract, sender, recipient and raw amount.');
+            }
+            $limit = $this->strictGasLimit($this->tokenSweepCall($sender, $tokenContract, $recipient, $amountRaw));
+            $price = $this->rpcQuantity($this->rpc->call('eth_gasPrice')['result'] ?? null, 'gas price', true);
+
+            return bcmul((string) $limit, $price, 0);
+        }
+
+        // Retain the context-free pricing quote. Sweeps always use the exact transfer.
         try {
             $gasPriceRes = $this->rpc->call('eth_gasPrice', []);
             $gasPriceWei = gmp_strval(gmp_init($gasPriceRes['result'] ?? '0x4a817c800', 16), 10);
@@ -324,29 +328,181 @@ class EvmDriver implements NetworkDriverInterface
         }
     }
 
-    public function fuelSubWallet(string $masterGasPrivateKey, string $subWalletAddress, ?string $tokenContract = null): TransactionResult
-    {
-        $requiredGasWei = $this->estimateTokenTransferGasCost($tokenContract);
-        $currentBalanceWei = $this->getBalance($subWalletAddress)->balanceRaw;
-
-        // If sub-wallet already has enough gas, no fueling needed
-        if (bccomp($currentBalanceWei, $requiredGasWei) >= 0) {
-            return new TransactionResult(true, null, null, 'Sub-wallet already has sufficient gas.');
+    public function fuelSubWallet(
+        string $masterGasPrivateKey,
+        string $subWalletAddress,
+        ?string $tokenContract = null,
+        ?string $recipient = null,
+        ?string $amountRaw = null,
+    ): TransactionResult {
+        if ($tokenContract === null || $recipient === null || $amountRaw === null) {
+            return new TransactionResult(false, errorMessage: 'ERC-20 funding requires the token contract, sweep recipient and raw token amount.');
         }
 
-        $deficitWei = bcsub($requiredGasWei, $currentBalanceWei);
-        // Add 10% safety buffer for gas price fluctuations
-        $fuelAmountWei = bcadd($deficitWei, bcdiv($deficitWei, '10', 0));
+        return $this->withSignerLock($subWalletAddress, function () use ($masterGasPrivateKey, $subWalletAddress, $tokenContract, $recipient, $amountRaw): TransactionResult {
+            try {
+                $this->reconcileSweepFunding($subWalletAddress);
+                $call = $this->tokenSweepCall($subWalletAddress, $tokenContract, $recipient, $amountRaw);
+                $quote = $this->quoteTokenSweep($call);
 
-        $from = $this->generator->privateKeyToAddress($masterGasPrivateKey);
-        $gasLimit = $this->estimateNativeTransferGasLimit($from, $subWalletAddress, $fuelAmountWei);
+                return $this->fundSweepQuote($masterGasPrivateKey, $subWalletAddress, $quote);
+            } catch (\Throwable $exception) {
+                return new TransactionResult(false, errorMessage: $exception->getMessage());
+            }
+        }, 'sweep');
+    }
+
+    /** @return array{from: string, to: string, data: string, value: string, gasPrice: string} */
+    private function tokenSweepCall(string $from, string $token, string $recipient, string $amount): array
+    {
+        if (! ctype_digit($amount) || bccomp($amount, '0', 0) <= 0 || gmp_cmp(gmp_init($amount, 10), gmp_sub(gmp_pow(2, 256), 1)) > 0) {
+            throw new \InvalidArgumentException('An ERC-20 sweep requires a positive uint256 amount in base units.');
+        }
+        foreach ([$from, $token, $recipient] as $address) {
+            if (! preg_match('/^0x[0-9a-f]{40}$/iD', $address)) {
+                throw new \InvalidArgumentException('An ERC-20 sweep requires valid sender, token and recipient addresses.');
+            }
+        }
+
+        return [
+            'from' => $from,
+            'to' => $token,
+            'data' => '0x'.EvmTransactionSigner::buildErc20TransferData($recipient, $amount),
+            'value' => '0x0',
+            'gasPrice' => '0x0',
+        ];
+    }
+
+    /** @return array{limit: int, price: string, shortfall: string} */
+    private function quoteTokenSweep(array $call): array
+    {
+        $limit = $this->strictGasLimit($call);
+        $price = $this->rpcQuantity($this->rpc->call('eth_gasPrice')['result'] ?? null, 'gas price', true);
+        $balance = $this->nativeBalanceAt($call['from'], 'latest');
+        $shortfall = bcsub(bcmul((string) $limit, $price, 0), $balance, 0);
+
+        return ['limit' => $limit, 'price' => $price, 'shortfall' => bccomp($shortfall, '0', 0) > 0 ? $shortfall : '0'];
+    }
+
+    private function strictGasLimit(array $call): int
+    {
+        $estimate = $this->rpcQuantity($this->rpc->call('eth_estimateGas', [$call])['result'] ?? null, 'gas estimate', true);
+        $limit = bcdiv(bcadd(bcmul($estimate, '6', 0), '4', 0), '5', 0);
+        if (bccomp($limit, (string) PHP_INT_MAX, 0) > 0) {
+            throw new \RuntimeException('EVM gas estimate exceeds the supported gas limit.');
+        }
+
+        return (int) $limit;
+    }
+
+    private function nativeBalanceAt(string $address, string $block): string
+    {
+        return $this->rpcQuantity($this->rpc->call('eth_getBalance', [$address, $block])['result'] ?? null, 'native balance');
+    }
+
+    private function rpcQuantity(mixed $value, string $label, bool $positive = false): string
+    {
+        if (! is_string($value) || ! preg_match('/^0x(?:0|[1-9a-f][0-9a-f]*)$/iD', $value) || ($positive && strtolower($value) === '0x0')) {
+            throw new \RuntimeException("The EVM RPC returned an invalid {$label}.");
+        }
+
+        return gmp_strval(gmp_init(substr($value, 2), 16), 10);
+    }
+
+    /** @param array{limit: int, price: string, shortfall: string} $quote */
+    private function fundSweepQuote(string $key, string $deposit, array $quote): TransactionResult
+    {
+        if ($quote['shortfall'] === '0') {
+            return new TransactionResult(true);
+        }
+
+        $sponsor = $this->generator->privateKeyToAddress($key);
+        if (strcasecmp($sponsor, $deposit) === 0) {
+            throw new \RuntimeException('Sponsor wallet must differ from an underfunded deposit wallet.');
+        }
+
+        if (bccomp($this->nativeBalanceAt($sponsor, 'pending'), $quote['shortfall'], 0) < 0) {
+            throw new \RuntimeException('Sponsor wallet cannot cover the top-up and its network fee.');
+        }
+
+        $limit = $this->strictGasLimit([
+            'from' => $sponsor,
+            'to' => $deposit,
+            'value' => '0x'.gmp_strval(gmp_init($quote['shortfall'], 10), 16),
+            'gasPrice' => '0x0',
+        ]);
+        $cost = bcadd($quote['shortfall'], bcmul((string) $limit, $quote['price'], 0), 0);
 
         return $this->sendTransaction([
-            'from_private_key' => $masterGasPrivateKey,
-            'to' => $subWalletAddress,
-            'value' => $fuelAmountWei,
-            'gas_limit' => $gasLimit,
+            'from_private_key' => $key,
+            'to' => $deposit,
+            'value' => $quote['shortfall'],
+            'gas_limit' => $limit,
+            'gas_price' => $quote['price'],
+            'before_sign' => function () use ($sponsor, $cost): void {
+                if (bccomp($this->nativeBalanceAt($sponsor, 'pending'), $cost, 0) < 0) {
+                    throw new \RuntimeException('Sponsor wallet cannot cover the top-up and its network fee.');
+                }
+            },
+            'before_broadcast' => fn (string $hash) => $this->setSweepFunding($deposit, $hash),
         ]);
+    }
+
+    private function signedTransactionHash(string $signed): string
+    {
+        return '0x'.Keccak::hash(hex2bin(EvmTransactionSigner::strip0x($signed)));
+    }
+
+    private function fundingKey(string $address): string
+    {
+        return 'blockchainsdk_evm_funding_'.$this->chainId.'_'.strtolower($address);
+    }
+
+    private function pendingSweepFunding(string $address): ?string
+    {
+        $key = $this->fundingKey($address);
+        if (class_exists(Cache::class) && Cache::getFacadeApplication() !== null) {
+            return Cache::get($key);
+        }
+
+        $file = sys_get_temp_dir().DIRECTORY_SEPARATOR.$key.'.state';
+        if (! is_file($file)) {
+            return null;
+        }
+        $hash = file_get_contents($file);
+        if (! is_string($hash) || ! preg_match('/^0x[0-9a-f]{64}$/D', $hash)) {
+            throw new \RuntimeException('The pending EVM funding record could not be read.');
+        }
+
+        return $hash;
+    }
+
+    private function setSweepFunding(string $address, ?string $hash): void
+    {
+        $key = $this->fundingKey($address);
+        if (class_exists(Cache::class) && Cache::getFacadeApplication() !== null) {
+            $saved = $hash === null ? Cache::forget($key) : Cache::forever($key, $hash);
+        } else {
+            $file = sys_get_temp_dir().DIRECTORY_SEPARATOR.$key.'.state';
+            $saved = $hash === null ? unlink($file) : file_put_contents($file, $hash, LOCK_EX) === strlen($hash);
+        }
+        if (! $saved) {
+            throw new \RuntimeException('Could not update the pending EVM funding record.');
+        }
+    }
+
+    private function reconcileSweepFunding(string $address): ?TransactionReceipt
+    {
+        if (! $hash = $this->pendingSweepFunding($address)) {
+            return null;
+        }
+        $receipt = $this->getTransactionReceipt($hash);
+        if (! $receipt || $receipt->blockNumber <= 0 || ! isset($receipt->raw['status'])) {
+            throw new \RuntimeException("Gas funding {$hash} is unresolved.");
+        }
+        $this->setSweepFunding($address, null);
+
+        return $receipt->isSuccessful ? $receipt : null;
     }
 
     public function getTransactionReceipt(string $txHash): ?TransactionReceipt
@@ -403,34 +559,65 @@ class EvmDriver implements NetworkDriverInterface
 
     public function sweepTokenWithGasSponsorship(string $subWalletPrivateKey, string $masterGasPrivateKey, string $toVaultAddress, string $tokenContract, ?string $amount = null): TransactionResult
     {
-        $fromAddress = $this->generator->privateKeyToAddress($subWalletPrivateKey);
+        $from = $this->generator->privateKeyToAddress($subWalletPrivateKey);
 
-        // 1. Ensure sub-wallet is fueled with native gas
-        $fuelResult = $this->fuelSubWallet($masterGasPrivateKey, $fromAddress, $tokenContract);
-        if (! $fuelResult->success && empty($fuelResult->txHash)) {
-            return new TransactionResult(false, null, null, 'Failed to fuel sub-wallet with gas: '.($fuelResult->errorMessage ?? 'Unknown error'));
-        }
+        return $this->executeTokenSweep($from, $subWalletPrivateKey, $toVaultAddress, $tokenContract, $amount, $masterGasPrivateKey);
+    }
 
-        // 2. If gas funding was broadcast, wait for on-chain receipt before sweeping
-        if (! empty($fuelResult->txHash)) {
+    private function executeTokenSweep(string $from, string $walletKey, string $recipient, string $contract, ?string $amount, ?string $sponsorKey): TransactionResult
+    {
+        return $this->withSignerLock($from, function () use ($from, $walletKey, $recipient, $contract, $amount, $sponsorKey): TransactionResult {
+            $fundingFee = '0';
+            $fundingHash = null;
+
             try {
-                $receipt = $this->waitForTransactionReceipt($fuelResult->txHash);
-                if (! $receipt) {
-                    return new TransactionResult(false, null, null, "Gas funding tx {$fuelResult->txHash} timed out waiting for on-chain receipt.");
+                if ($receipt = $this->reconcileSweepFunding($from)) {
+                    $fundingHash = $receipt->txHash;
+                    $fundingFee = $receipt->feeSpent();
                 }
-            } catch (\Throwable $e) {
-                return new TransactionResult(false, null, null, 'Gas funding failed: '.$e->getMessage());
+                $amount ??= $this->getBalance($from, $contract)->balanceRaw;
+                $call = $this->tokenSweepCall($from, $contract, $recipient, $amount);
+
+                for ($topUps = 0; ; $topUps++) {
+                    $quote = $this->quoteTokenSweep($call);
+                    if ($quote['shortfall'] === '0') {
+                        $result = $this->sendTransaction([
+                            'from_private_key' => $walletKey,
+                            'to' => $contract,
+                            'data' => $call['data'],
+                            'value' => '0',
+                            'gas_limit' => $quote['limit'],
+                            'gas_price' => $quote['price'],
+                        ]);
+
+                        return new TransactionResult(
+                            $result->success, $result->txHash, $result->rawSignedHex, $result->errorMessage,
+                            $result->meta + ['sponsorship_tx_hash' => $fundingHash, 'sponsorship_fee' => $fundingFee],
+                            $result->receipt
+                        );
+                    }
+
+                    if (! $sponsorKey || $topUps >= self::MAX_SWEEP_TOP_UPS) {
+                        throw new \RuntimeException('Deposit wallet cannot cover the estimated ERC-20 sweep fee.');
+                    }
+                    $funded = $this->fundSweepQuote($sponsorKey, $from, $quote);
+                    if (! $funded->success || ! $funded->txHash) {
+                        throw new \RuntimeException('Gas sponsorship broadcast failed: '.($funded->errorMessage ?? 'missing transaction hash'));
+                    }
+                    $receipt = $this->waitForTransactionReceipt($funded->txHash);
+                    if (! $receipt instanceof TransactionReceipt || ! $receipt->isSuccessful || $receipt->blockNumber <= 0 || ! isset($receipt->raw['status'])) {
+                        throw new \RuntimeException("Gas funding {$funded->txHash} is unresolved.");
+                    }
+                    $this->setSweepFunding($from, null);
+                    $fundingHash = $funded->txHash;
+                    $fundingFee = bcadd($fundingFee, $receipt->feeSpent(), 18);
+                }
+            } catch (\Throwable $exception) {
+                return new TransactionResult(false, errorMessage: $exception->getMessage(), meta: [
+                    'sponsorship_tx_hash' => $fundingHash, 'sponsorship_fee' => $fundingFee,
+                ]);
             }
-        }
-
-        // 3. Verify sub-wallet has enough gas balance to execute the ERC-20 transfer
-        $gasBalanceWei = $this->getBalance($fromAddress)->balanceRaw;
-        if (bccomp($gasBalanceWei, '0') <= 0) {
-            return new TransactionResult(false, null, null, 'Sub-wallet gas balance is 0 after funding attempt.');
-        }
-
-        // 4. Execute ERC-20 token sweep
-        return $this->sweep($subWalletPrivateKey, $toVaultAddress, $tokenContract, $amount);
+        }, 'sweep');
     }
 
     public function broadcastRawTransaction(string $signedRawTx): TransactionResult

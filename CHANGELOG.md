@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [v1.2.5] - 2026-12-05
+
+### Fixed
+
+- TRC-20 sweeps activate inactive accounts before pricing transfers and require the exact Transfer event in simulation and in the SDK command's solidified receipt. The command persists signed attempts before broadcast and retains native TRX while a token sweep is unresolved.
+- ERC-20 sweeps estimate the actual transfer, fund only the exact shortfall, and use the final quote for submission. Funding retries reconcile pending transactions and refresh fees after confirmation.
+
+---
+
 ## [v1.2.4] - 2026-12-04
 
 ### Added

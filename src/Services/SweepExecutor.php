@@ -3,8 +3,8 @@
 namespace BlockchainSdk\Services;
 
 use BlockchainSdk\Contracts\NetworkDriverInterface;
+use BlockchainSdk\Drivers\Evm\EvmDriver;
 use BlockchainSdk\DTOs\SweepResult;
-use RuntimeException;
 
 class SweepExecutor
 {
@@ -26,7 +26,7 @@ class SweepExecutor
         $sponsorshipFee = '0';
 
         // 1. Non-EVM tokens with gas sponsorship (e.g. Solana, TRON)
-        if ($tokenContract && $masterGasPrivateKey && ! $isEvmNetwork) {
+        if ($tokenContract && $masterGasPrivateKey && ! $isEvmNetwork && ! $driver instanceof EvmDriver) {
             $transaction = $driver->sweepTokenWithGasSponsorship(
                 $fromPrivateKey,
                 $masterGasPrivateKey,
@@ -56,24 +56,15 @@ class SweepExecutor
             );
         }
 
-        // 2. EVM tokens: 2-step fueling sub-wallet first
-        if ($tokenContract && $masterGasPrivateKey && $isEvmNetwork) {
-            $fuelResult = $driver->fuelSubWallet($masterGasPrivateKey, $fromAddress, $tokenContract);
-
-            if (! $fuelResult->success && empty($fuelResult->txHash)) {
-                throw new RuntimeException('Failed to fund sub-wallet for gas: '.($fuelResult->errorMessage ?? 'Unknown error.'));
-            }
-
-            if ($fuelResult->txHash) {
-                $sponsorshipTxHash = $fuelResult->txHash;
-                // Wait for fuel receipt before executing token sweep
-                $receipt = $driver->waitForTransactionReceipt($fuelResult->txHash, 30);
-                $sponsorshipFee = $receipt?->feeSpent() ?? $this->resolveFee($driver, $fuelResult->txHash);
-            }
+        if ($driver instanceof EvmDriver && $tokenContract && $masterGasPrivateKey) {
+            $transaction = $driver->sweepTokenWithGasSponsorship(
+                $fromPrivateKey, $masterGasPrivateKey, $toVaultAddress, $tokenContract, $amount
+            );
+            $sponsorshipTxHash = $transaction->meta['sponsorship_tx_hash'] ?? null;
+            $sponsorshipFee = $transaction->meta['sponsorship_fee'] ?? '0';
+        } else {
+            $transaction = $driver->sweep($fromPrivateKey, $toVaultAddress, $tokenContract, $amount);
         }
-
-        // 3. Execute sweep
-        $transaction = $driver->sweep($fromPrivateKey, $toVaultAddress, $tokenContract, $amount);
 
         if (! $transaction->success || ! $transaction->txHash) {
             return new SweepResult(

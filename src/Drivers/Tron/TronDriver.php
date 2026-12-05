@@ -156,24 +156,22 @@ class TronDriver implements NetworkDriverInterface
             $params['before_broadcast'](hash('sha256', hex2bin($rawTx['raw_data_hex'])), $signedJson);
         }
 
-        return $this->broadcastRawTransaction($signedJson);
+        $broadcast = $this->broadcastRawTransaction($signedJson);
+        if ($broadcast->success && ! $broadcast->txHash) {
+            return new TransactionResult(true, hash('sha256', hex2bin($rawTx['raw_data_hex'])), $signedJson);
+        }
+
+        return $broadcast;
     }
 
     public function sweep(string $fromPrivateKey, string $toAddress, ?string $tokenContract = null, ?string $amount = null): TransactionResult
     {
-        $from = $this->generator->privateKeyToAddress($fromPrivateKey);
-        $balance = $this->getBalance($from, $tokenContract);
-
         if ($tokenContract) {
-            $sweepAmount = $amount ?? $balance->balanceRaw;
-
-            return $this->sendTransaction([
-                'from_private_key' => $fromPrivateKey,
-                'to' => $toAddress,
-                'token_contract' => $tokenContract,
-                'amount_raw' => $sweepAmount,
-            ]);
+            return $this->sweepSponsoredToken($fromPrivateKey, null, $toAddress, $tokenContract, $amount, null);
         }
+
+        $from = $this->generator->privateKeyToAddress($fromPrivateKey);
+        $balance = $this->getBalance($from);
 
         $feeSun = 1500000; // 1.5 TRX standard bandwidth fee
         $sweepable = bcsub($balance->balanceRaw, (string) $feeSun);
@@ -223,22 +221,24 @@ class TronDriver implements NetworkDriverInterface
      */
     public function sweepTokenWithTrackedGasSponsorship(
         string $subWalletPrivateKey,
-        string $masterGasPrivateKey,
+        ?string $masterGasPrivateKey,
         string $toVaultAddress,
         string $tokenContract,
         callable $recordFunding,
         ?string $amount = null,
+        ?callable $recordTransfer = null,
     ): TransactionResult {
-        return $this->sweepSponsoredToken($subWalletPrivateKey, $masterGasPrivateKey, $toVaultAddress, $tokenContract, $amount, $recordFunding);
+        return $this->sweepSponsoredToken($subWalletPrivateKey, $masterGasPrivateKey, $toVaultAddress, $tokenContract, $amount, $recordFunding, $recordTransfer);
     }
 
     private function sweepSponsoredToken(
         string $subWalletPrivateKey,
-        string $masterGasPrivateKey,
+        ?string $masterGasPrivateKey,
         string $toVaultAddress,
         string $tokenContract,
         ?string $amount,
         ?callable $recordFunding,
+        ?callable $recordTransfer = null,
     ): TransactionResult {
         try {
             $from = $this->generator->privateKeyToAddress($subWalletPrivateKey);
@@ -250,11 +250,32 @@ class TronDriver implements NetworkDriverInterface
             $ownerHex = bin2hex(Base58::decodeCheck($from));
             $toHex = bin2hex(Base58::decodeCheck($toVaultAddress));
             $call = $this->tokenTransferCall($ownerHex, $toHex, $tokenContract, $amount);
+            $account = $this->rpc->post('wallet/getaccount', ['address' => $ownerHex]);
+            if ($account === []) {
+                if (! $masterGasPrivateKey) {
+                    return new TransactionResult(false, errorMessage: 'TRON account activation requires a gas sponsor.');
+                }
+
+                // A minimal positive TRX transfer activates the account. Price the token call afterward.
+                if ($failure = $this->fundAndConfirm($masterGasPrivateKey, $from, '1', $recordFunding)) {
+                    return $failure;
+                }
+            } elseif (empty($account['address'])) {
+                return new TransactionResult(false, errorMessage: 'Could not determine whether the TRON account is active.');
+            }
+
             $simulation = $this->rpc->post('wallet/triggerconstantcontract', $call);
-            $energy = (int) ($simulation['energy_used'] ?? 0);
+            $energy = filter_var($simulation['energy_used'] ?? null, FILTER_VALIDATE_INT);
             $rawHex = $simulation['transaction']['raw_data_hex'] ?? '';
-            if (empty($simulation['result']['result']) || $energy <= 0 || $rawHex === '') {
-                return new TransactionResult(false, null, null, 'Could not simulate the TRC-20 sweep.');
+            $execution = $simulation['transaction']['ret'][0] ?? null;
+            if (($simulation['result']['result'] ?? false) !== true
+                || ! is_array($execution)
+                || ! in_array($execution['ret'] ?? 'SUCESS', ['SUCESS', 'SUCCESS'], true)
+                || ($execution['contractRet'] ?? 'SUCCESS') !== 'SUCCESS'
+                || $energy <= 0
+                || ! is_string($rawHex) || ! ctype_xdigit($rawHex) || strlen($rawHex) % 2 !== 0
+                || ! $this->hasTransferEvent($simulation['logs'] ?? [], $call)) {
+                return new TransactionResult(false, errorMessage: 'TRC-20 simulation did not prove the requested transfer.');
             }
 
             $prices = array_column(
@@ -282,19 +303,12 @@ class TronDriver implements NetworkDriverInterface
             $shortfall = bcsub((string) $requiredSun, $this->getBalance($from)->balanceRaw, 0);
 
             if (bccomp($shortfall, '0', 0) > 0) {
-                $funding = $this->sendTransaction([
-                    'from_private_key' => $masterGasPrivateKey,
-                    'to' => $from,
-                    'amount_sun' => $shortfall,
-                    'before_broadcast' => $recordFunding,
-                ]);
-                if (! $funding->success || ! $funding->txHash) {
-                    return new TransactionResult(false, null, null, 'Failed to sponsor TRX fee: '.($funding->errorMessage ?? 'Missing funding hash.'));
+                if (! $masterGasPrivateKey) {
+                    return new TransactionResult(false, errorMessage: 'Insufficient TRX for the simulated token transfer.');
                 }
 
-                $receipt = $this->waitForTransactionReceipt($funding->txHash);
-                if (! $receipt instanceof TransactionReceipt || ! $receipt->isSuccessful) {
-                    return new TransactionResult(false, null, null, "TRX funding {$funding->txHash} has no successful receipt.");
+                if ($failure = $this->fundAndConfirm($masterGasPrivateKey, $from, $shortfall, $recordFunding)) {
+                    return $failure;
                 }
             }
 
@@ -304,10 +318,57 @@ class TronDriver implements NetworkDriverInterface
                 'token_contract' => $tokenContract,
                 'amount_raw' => $amount,
                 'fee_limit' => $feeLimit,
+                'before_broadcast' => $recordTransfer,
             ]);
         } catch (\Throwable $exception) {
             return new TransactionResult(false, null, null, $exception->getMessage());
         }
+    }
+
+    private function fundAndConfirm(string $key, string $address, string $amount, ?callable $recordFunding): ?TransactionResult
+    {
+        $funding = $this->sendTransaction([
+            'from_private_key' => $key,
+            'to' => $address,
+            'amount_sun' => $amount,
+            'before_broadcast' => $recordFunding,
+        ]);
+        if (! $funding->success || ! $funding->txHash) {
+            return new TransactionResult(false, errorMessage: 'Failed to sponsor TRX fee: '.($funding->errorMessage ?? 'Missing funding hash.'));
+        }
+
+        $receipt = $this->waitForTransactionReceipt($funding->txHash);
+
+        return $receipt instanceof TransactionReceipt && $receipt->isSuccessful
+            ? null
+            : new TransactionResult(false, errorMessage: "TRX funding {$funding->txHash} has no successful receipt.");
+    }
+
+    public function confirmsTokenSweep(TransactionReceipt $receipt, string $contract, string $from, string $to, string $amount): bool
+    {
+        return $receipt->isSuccessful && $receipt->blockNumber > 0 && ($receipt->raw['receipt']['result'] ?? null) === 'SUCCESS'
+            && $this->hasTransferEvent($receipt->logs, $this->tokenTransferCall(
+                bin2hex(Base58::decodeCheck($from)), bin2hex(Base58::decodeCheck($to)), $contract, $amount
+            ));
+    }
+
+    private function hasTransferEvent(array $logs, array $call): bool
+    {
+        $sender = str_pad(substr($call['owner_address'], 2), 64, '0', STR_PAD_LEFT);
+        $recipient = substr($call['parameter'], 0, 64);
+        $amount = substr($call['parameter'], 64);
+
+        foreach ($logs as $log) {
+            $address = strtolower($log['address'] ?? '');
+            $topics = array_map('strtolower', $log['topics'] ?? []);
+            if (in_array($address, [$call['contract_address'], substr($call['contract_address'], 2)], true)
+                && $topics === ['ddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef', $sender, $recipient]
+                && strtolower($log['data'] ?? '') === $amount) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private function tokenTransferCall(string $ownerHex, string $toHex, string $tokenContract, string $amount): array
@@ -434,8 +495,8 @@ class TronDriver implements NetworkDriverInterface
     public function getTransactionReceipt(string $txHash): ?TransactionReceipt
     {
         try {
-            $res = $this->rpc->post('wallet/gettransactioninfobyid', ['value' => $txHash]);
-            if (! empty($res['id'])) {
+            $res = $this->rpc->post('walletsolidity/gettransactioninfobyid', ['value' => $txHash]);
+            if (strcasecmp((string) ($res['id'] ?? ''), $txHash) === 0 && ($res['blockNumber'] ?? 0) > 0) {
                 $feeSun = (string) ($res['fee'] ?? '0');
                 $blockNumber = (int) ($res['blockNumber'] ?? 0);
                 $contractResult = $res['receipt']['result'] ?? $res['result'] ?? 'SUCCESS';
@@ -448,7 +509,8 @@ class TronDriver implements NetworkDriverInterface
                     effectiveGasPrice: '1',
                     isSuccessful: $isSuccessful,
                     logs: $res['log'] ?? [],
-                    raw: $res
+                    raw: $res,
+                    nativeDecimals: 6
                 );
             }
         } catch (\Throwable $e) {

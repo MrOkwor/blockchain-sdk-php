@@ -5,6 +5,7 @@ namespace BlockchainSdk\Tests;
 use BlockchainSdk\BlockchainManager;
 use BlockchainSdk\Crypto\MasterWalletDerivation;
 use BlockchainSdk\Drivers\Litecoin\LitecoinDriver;
+use BlockchainSdk\Drivers\Tron\TronDriver;
 use BlockchainSdk\Drivers\Xrp\XrpDriver;
 use BlockchainSdk\DTOs\TokenBalance;
 use BlockchainSdk\DTOs\TransactionReceipt;
@@ -196,16 +197,67 @@ class LaravelNativeNetworksTest extends TestCase
         }
     }
 
-    private function command(LitecoinDriver|XrpDriver $driver): CommandTester
+    private function command(LitecoinDriver|TronDriver|XrpDriver $driver): CommandTester
     {
         $manager = $this->createMock(BlockchainManager::class);
         $manager->method('driver')->willReturn($driver);
         $manager->method('getMasterWallet')->willReturn('vault');
+        $manager->method('getMasterGasKey')->willReturn('sponsor');
         Blockchain::swap($manager);
         $command = new SweepCommand;
         $command->setLaravel($this->app);
 
         return new CommandTester($command);
+    }
+
+    public function test_tron_command_reconciles_before_funding_again_and_records_only_a_matching_receipt(): void
+    {
+        Event::fake([WalletSwept::class]);
+        $wallet = BlockchainSdkWallet::create([
+            'network' => 'tron', 'address' => 'tron-wallet', 'private_key' => 'test-key', 'balance' => '2', 'is_active' => true,
+        ]);
+        $signed = json_encode(['raw_data' => ['expiration' => now()->addMinute()->getTimestampMs()]], JSON_THROW_ON_ERROR);
+        $funded = new TransactionReceipt('funding', 10, '0', '1', true);
+        $swept = new TransactionReceipt('token', 11, '0', '1', true);
+        $driver = $this->createMock(TronDriver::class);
+        $driver->method('getBalance')->willReturn(new TokenBalance('USDT', '2000000', '2', 6));
+        $driver->expects($this->never())->method('sweep');
+        $attempts = 0;
+        $driver->expects($this->exactly(2))->method('sweepTokenWithTrackedGasSponsorship')
+            ->willReturnCallback(function ($key, $sponsor, $vault, $contract, $recordFunding, $amount, $recordTransfer) use ($signed, $wallet, &$attempts): TransactionResult {
+                $cacheKey = 'blockchainsdk:tron-sweep:'.hash('sha256', 'tron:'.$wallet->address).':funding';
+                if (++$attempts === 1) {
+                    $recordFunding('funding', $signed);
+                    $this->assertSame($signed, \Illuminate\Support\Facades\Cache::get($cacheKey)['signed']);
+
+                    return new TransactionResult(false, errorMessage: 'Funding confirmation pending.');
+                }
+
+                $recordTransfer('token', $signed);
+
+                return new TransactionResult(true, 'token');
+            });
+        $receiptChecks = 0;
+        $driver->method('getTransactionReceipt')->willReturnCallback(static function ($hash) use (&$receiptChecks, $funded, $swept) {
+            return $hash === 'funding' ? (++$receiptChecks === 1 ? null : $funded) : $swept;
+        });
+        $driver->expects($this->once())->method('broadcastRawTransaction')->with($signed)->willReturn(new TransactionResult(true, 'funding'));
+        $driver->expects($this->once())->method('waitForTransactionReceipt')->with('token')->willReturn(null);
+        $driver->expects($this->exactly(2))->method('confirmsTokenSweep')
+            ->with($swept, 'contract', 'tron-wallet', 'vault', '2000000')->willReturnOnConsecutiveCalls(false, true);
+        $tester = $this->command($driver);
+        $arguments = ['network' => 'tron', '--token' => 'contract', '--sponsor' => true];
+
+        for ($pass = 0; $pass < 4; $pass++) {
+            $this->assertSame(0, $tester->execute($arguments));
+            $this->assertSame(0, BlockchainSdkSweep::count());
+            Event::assertNotDispatched(WalletSwept::class);
+            $this->assertSame(0, $tester->execute(['network' => 'tron']));
+            $this->assertStringContainsString('Keeping TRX', $tester->getDisplay());
+        }
+        $this->assertSame(0, $tester->execute($arguments));
+        $this->assertSame('token', BlockchainSdkSweep::sole()->tx_hash);
+        Event::assertDispatched(WalletSwept::class);
     }
 
     public function test_unconfirmed_sweep_does_not_credit_or_change_wallet_balance(): void

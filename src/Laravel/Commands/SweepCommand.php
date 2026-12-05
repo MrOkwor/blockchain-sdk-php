@@ -5,12 +5,15 @@ namespace BlockchainSdk\Laravel\Commands;
 use App\Models\BlockchainSdkDeposit;
 use App\Models\BlockchainSdkSweep;
 use App\Models\BlockchainSdkWallet;
+use BlockchainSdk\Drivers\Tron\TronDriver;
 use BlockchainSdk\DTOs\TransactionReceipt;
+use BlockchainSdk\DTOs\TransactionResult;
 use BlockchainSdk\Laravel\Events\WalletSwept;
 use BlockchainSdk\Laravel\Facades\Blockchain;
 use Illuminate\Console\Command;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 
@@ -123,20 +126,92 @@ class SweepCommand extends Command
         $this->line("Scanning {$wallets->count()} active sub-wallets on [{$network}]...");
 
         $sweptCount = 0;
+        $isTron = $driver instanceof TronDriver;
+        $tronToken = $isTron && $tokenContract !== null;
+        $requiresConfirmedRecord = $requiresFinality || $tronToken;
+        $tronContracts = $isTron ? array_column(Blockchain::getSupportedTokens($network), 'contract') : [];
 
         foreach ($wallets as $wallet) {
+            $tronKey = 'blockchainsdk:tron-sweep:'.hash('sha256', $network.':'.$wallet->address);
+            $lock = $isTron ? Cache::lock($tronKey.':lock', 600) : null;
+            if ($lock && ! $lock->get()) {
+                continue;
+            }
+
             try {
+                $pendingTransfer = $isTron ? Cache::get($tronKey.':transfer') : null;
+                $pendingFunding = $isTron ? Cache::get($tronKey.':funding') : null;
+                if ($isTron && ! $tronToken) {
+                    $hasTokens = false;
+                    foreach ($tronContracts as $contract) {
+                        if ($contract && bccomp($driver->getBalance($wallet->address, $contract)->balanceRaw, '0', 0) > 0) {
+                            $hasTokens = true;
+                            break;
+                        }
+                    }
+                    if ($pendingTransfer || $pendingFunding || $hasTokens) {
+                        $this->warn("Keeping TRX on [{$wallet->address}] until its token sweep completes.");
+
+                        continue;
+                    }
+                }
+                if ($pendingTransfer && ($pendingTransfer['contract'] !== $tokenContract || $pendingTransfer['vault'] !== $masterVault)) {
+                    $this->warn('A different TRC-20 sweep for this wallet is unresolved.');
+
+                    continue;
+                }
                 $balance = $driver->getBalance($wallet->address, $tokenContract);
-                $balanceAmount = $requiresFinality ? $balance->balanceFormatted : (float) $balance->balanceFormatted;
+                $balanceAmount = $requiresConfirmedRecord ? $balance->balanceFormatted : (float) $balance->balanceFormatted;
 
                 $empty = $requiresFinality ? bccomp((string) $balanceAmount, '0', $balance->decimals) <= 0 : $balanceAmount <= 0;
-                if ($empty && ! ($requiresFinality && $driver->hasPendingSweep($wallet->address, $tokenContract))) {
+                if ($empty && ! $pendingTransfer && ! $pendingFunding && ! ($requiresFinality && $driver->hasPendingSweep($wallet->address, $tokenContract))) {
                     continue;
                 }
 
                 $this->info("Found balance: {$balanceAmount} {$tokenSymbol} on [{$wallet->address}]. Sweeping...");
 
-                if ($tokenContract && $shouldSponsor && $gasKey) {
+                if ($tronToken) {
+                    if ($pendingFunding && ! $this->checkTronAttempt($driver, $pendingFunding)) {
+                        $this->warn("TRX funding {$pendingFunding['hash']} is awaiting confirmation.");
+
+                        continue;
+                    }
+                    if ($pendingFunding) {
+                        Cache::forget($tronKey.':funding');
+                    }
+
+                    $amountRaw = $pendingTransfer['amount'] ?? $balance->balanceRaw;
+                    if ($pendingTransfer) {
+                        $tronReceipt = $this->checkTronAttempt($driver, $pendingTransfer);
+                        if (! $tronReceipt) {
+                            $this->warn("TRC-20 sweep {$pendingTransfer['hash']} is awaiting confirmation.");
+
+                            continue;
+                        }
+                        if (! $tronReceipt->isSuccessful) {
+                            Cache::forget($tronKey.':transfer');
+                            $this->warn('TRC-20 sweep reverted.');
+
+                            continue;
+                        }
+                        $result = new TransactionResult(true, $pendingTransfer['hash']);
+                        $balanceAmount = $pendingTransfer['formatted'];
+                    } else {
+                        $tronReceipt = null;
+                        $result = $driver->sweepTokenWithTrackedGasSponsorship(
+                            $wallet->private_key,
+                            $gasKey,
+                            $masterVault,
+                            $tokenContract,
+                            fn (string $hash, string $signed) => $this->recordTronAttempt($tronKey.':funding', ['hash' => $hash, 'signed' => $signed]),
+                            $amountRaw,
+                            fn (string $hash, string $signed) => $this->recordTronAttempt($tronKey.':transfer', [
+                                'hash' => $hash, 'signed' => $signed, 'contract' => $tokenContract, 'vault' => $masterVault,
+                                'amount' => $amountRaw, 'formatted' => $balanceAmount,
+                            ]),
+                        );
+                    }
+                } elseif ($tokenContract && $shouldSponsor && $gasKey) {
                     $result = $driver->sweepTokenWithGasSponsorship(
                         subWalletPrivateKey: $wallet->private_key,
                         masterGasPrivateKey: $gasKey,
@@ -158,7 +233,7 @@ class SweepCommand extends Command
                     $receipt = null;
                     // Confirm on-chain receipt if supported
                     try {
-                        $receipt = $driver->waitForTransactionReceipt($result->txHash);
+                        $receipt = $tronToken && $tronReceipt ? $tronReceipt : $driver->waitForTransactionReceipt($result->txHash);
                         if ($receipt) {
                             $blockNum = is_numeric($receipt->blockNumber ?? null) ? $receipt->blockNumber : hexdec($receipt['blockNumber'] ?? '0x0');
                             $this->info("✓ Sweep confirmed on-chain in block #{$blockNum}");
@@ -170,6 +245,13 @@ class SweepCommand extends Command
 
                     if ($requiresFinality && (! $receipt instanceof TransactionReceipt || ! $receipt->isSuccessful)) {
                         $this->warn('Sweep has not succeeded in a confirmed block/validated ledger; no deposit or balance changes were applied.');
+
+                        continue;
+                    }
+
+                    if ($tronToken && (! $receipt instanceof TransactionReceipt
+                        || ! $driver->confirmsTokenSweep($receipt, $tokenContract, $wallet->address, $masterVault, $amountRaw))) {
+                        $this->warn('TRC-20 sweep requires a successful confirmed receipt and the expected Transfer event.');
 
                         continue;
                     }
@@ -188,9 +270,9 @@ class SweepCommand extends Command
                         'is_credited' => $shouldCredit,
                         'credited_at' => $shouldCredit ? now() : null,
                     ];
-                    $recordSweep = function () use ($requiresFinality, $sweepModel, $result, $values, $depositModel, $wallet, $tokenContract, $networkType, $receipt): Model {
-                        $sweepRecord = $requiresFinality ? $sweepModel::firstOrCreate(['tx_hash' => $result->txHash], $values) : $sweepModel::create($values);
-                        if ($requiresFinality && ! $sweepRecord->wasRecentlyCreated) {
+                    $recordSweep = function () use ($requiresFinality, $requiresConfirmedRecord, $isTron, $sweepModel, $result, $values, $depositModel, $wallet, $tokenContract, $networkType, $receipt): Model {
+                        $sweepRecord = $requiresConfirmedRecord ? $sweepModel::firstOrCreate(['tx_hash' => $result->txHash], $values) : $sweepModel::create($values);
+                        if ($requiresConfirmedRecord && ! $sweepRecord->wasRecentlyCreated) {
                             return $sweepRecord;
                         }
                         if (class_exists($depositModel)) {
@@ -205,6 +287,9 @@ class SweepCommand extends Command
                                 $deposits->where('token_contract', $tokenContract)->whereIn('status', ['confirmed', 'credited']);
                                 $this->markCoveredDeposits($deposits, $networkType, $receipt, $result->meta, $updates);
                             } else {
+                                if ($isTron) {
+                                    $deposits->where('token_contract', $tokenContract)->whereIn('status', ['confirmed', 'credited']);
+                                }
                                 $deposits->update($updates);
                             }
                         }
@@ -213,9 +298,15 @@ class SweepCommand extends Command
 
                         return $sweepRecord;
                     };
-                    $sweepRecord = $requiresFinality ? DB::transaction($recordSweep) : $recordSweep();
-                    if ($requiresFinality && ! $sweepRecord->wasRecentlyCreated) {
-                        $driver->completeSweep($wallet->address, $tokenContract);
+                    $sweepRecord = $requiresConfirmedRecord ? DB::transaction($recordSweep) : $recordSweep();
+                    if ($tronToken) {
+                        Cache::forget($tronKey.':funding');
+                        Cache::forget($tronKey.':transfer');
+                    }
+                    if ($requiresConfirmedRecord && ! $sweepRecord->wasRecentlyCreated) {
+                        if ($requiresFinality) {
+                            $driver->completeSweep($wallet->address, $tokenContract);
+                        }
 
                         continue;
                     }
@@ -237,12 +328,32 @@ class SweepCommand extends Command
             } catch (\Throwable $e) {
                 $this->error("✗ Sweep exception for [{$wallet->address}]: ".$e->getMessage());
                 Log::error("Sweep exception for {$wallet->address}: ".$e->getMessage());
+            } finally {
+                $lock?->release();
             }
         }
 
         $this->info("Sweep pass complete. Swept {$sweptCount} sub-wallets.");
 
         return self::SUCCESS;
+    }
+
+    private function recordTronAttempt(string $key, array $attempt): void
+    {
+        if (! Cache::forever($key, $attempt)) {
+            throw new \RuntimeException('Could not persist the signed TRON transaction.');
+        }
+    }
+
+    private function checkTronAttempt(TronDriver $driver, array $attempt): ?TransactionReceipt
+    {
+        $receipt = $driver->getTransactionReceipt($attempt['hash']);
+        $expiration = json_decode($attempt['signed'], true)['raw_data']['expiration'] ?? null;
+        if (! $receipt && is_numeric($expiration) && $expiration > now()->getTimestampMs()) {
+            $driver->broadcastRawTransaction($attempt['signed']);
+        }
+
+        return $receipt;
     }
 
     private function markCoveredDeposits(Builder $deposits, string $networkType, TransactionReceipt $receipt, array $meta, array $updates): void
