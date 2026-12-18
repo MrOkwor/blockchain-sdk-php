@@ -4,101 +4,144 @@ namespace BlockchainSdk\Drivers\Solana;
 
 use BlockchainSdk\Contracts\TransactionSignerInterface;
 use BlockchainSdk\Crypto\Base58;
+use InvalidArgumentException;
+use RuntimeException;
 
 class SolanaTransactionSigner implements TransactionSignerInterface
 {
+    public const SYSTEM = '11111111111111111111111111111111';
+
+    public const TOKEN = 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA';
+
+    private const ASSOCIATED = 'ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL';
+
     public function signTransaction(array $params): string
     {
-        $privKeyBin = Base58::decode($params['private_key']);
-        $secretKey = strlen($privKeyBin) === 64 ? $privKeyBin : sodium_crypto_sign_seed_keypair($privKeyBin);
-
-        $fromAddress = $params['from_address'] ?? $params['from'] ?? '';
-        $toAddress = $params['to_address'] ?? $params['to'] ?? '';
-
-        $fromPub = str_pad(Base58::decode($fromAddress), 32, "\x00", STR_PAD_LEFT);
-        $toPub = str_pad(Base58::decode($toAddress), 32, "\x00", STR_PAD_LEFT);
-        $recentBlockhash = str_pad(Base58::decode($params['recent_blockhash'] ?? ''), 32, "\x00", STR_PAD_LEFT);
-
-        if (strlen($fromPub) !== 32 || strlen($toPub) !== 32) {
-            throw new \InvalidArgumentException("Invalid Solana address length: from ({$fromAddress}) or to ({$toAddress}).");
+        $key = Base58::decode($params['private_key']);
+        $pair = sodium_crypto_sign_seed_keypair(substr($key, 0, 32));
+        $secret = sodium_crypto_sign_secretkey($pair);
+        if ((strlen($key) !== 32 && ! hash_equals($secret, $key)) ||
+            sodium_crypto_sign_publickey($pair) !== self::bytes($params['from_address'] ?? $params['from'])) {
+            throw new InvalidArgumentException('Invalid Solana signing key or payer.');
         }
+        $message = $this->message($params);
 
-        if (strlen($recentBlockhash) !== 32) {
-            throw new \InvalidArgumentException('Invalid Solana recentBlockhash length: must be 32 bytes.');
-        }
+        return base64_encode("\x01".sodium_crypto_sign_detached($message, $secret).$message);
+    }
 
-        $tokenContract = $params['token_contract'] ?? null;
-
-        if ($tokenContract) {
-            // SPL Token TransferChecked Instruction
-            $tokenMintPub = str_pad(Base58::decode($tokenContract), 32, "\x00", STR_PAD_LEFT);
-            $fromAtaPub = str_pad(Base58::decode(self::deriveAssociatedTokenAccount($params['from_address'], $tokenContract)), 32, "\x00", STR_PAD_LEFT);
-            $toAtaPub = str_pad(Base58::decode(self::deriveAssociatedTokenAccount($params['to_address'], $tokenContract)), 32, "\x00", STR_PAD_LEFT);
-            $tokenProgram = str_pad(Base58::decode('TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA'), 32, "\x00", STR_PAD_LEFT);
-
-            $amountRaw = (int) $params['amount_raw'];
-            $decimals = (int) ($params['decimals'] ?? 6);
-
-            // TransferChecked Instruction data: [12 (u8), amount (u64 little-endian), decimals (u8)]
-            $instructionData = chr(12).pack('P', $amountRaw).chr($decimals);
-
-            // Account Keys: [From (payer/signer), From ATA, Mint, To ATA, TokenProgram]
-            $accountKeys = [$fromPub, $fromAtaPub, $tokenMintPub, $toAtaPub, $tokenProgram];
-            $header = "\x01\x00\x02"; // 1 signer, 0 readonly signed, 2 readonly unsigned
-
-            $accountsPayload = self::compactU16(count($accountKeys)).implode('', $accountKeys);
-            $compiledInstruction = chr(4)."\x04\x01\x02\x03\x00".self::compactU16(strlen($instructionData)).$instructionData;
-            $instructionsPayload = self::compactU16(1).$compiledInstruction;
+    public function message(array $params): string
+    {
+        $payer = $params['from_address'] ?? $params['from'];
+        $to = $params['to_address'] ?? $params['to'];
+        $mint = $params['token_contract'] ?? null;
+        $writable = [$payer => true];
+        $instructions = [];
+        if ($mint) {
+            $destination = self::deriveAssociatedTokenAccount($to, $mint);
+            if ($params['create_destination'] ?? false) {
+                $instructions[] = [self::ASSOCIATED, [$payer, $destination, $to, $mint, self::SYSTEM, self::TOKEN], "\x01"];
+            }
+            $sources = $params['sources'] ?? [self::deriveAssociatedTokenAccount($payer, $mint) => $params['amount_raw']];
+            if (! $sources || ! isset($params['decimals']) || $params['decimals'] < 0 || $params['decimals'] > 255) {
+                throw new InvalidArgumentException('Missing SPL sources or invalid mint precision.');
+            }
+            foreach ($sources as $source => $amount) {
+                $writable[$source] = true;
+                $instructions[] = [self::TOKEN, [$source, $mint, $destination, $payer], "\x0c".self::amount($amount).chr($params['decimals'])];
+            }
+            $writable[$destination] = true;
         } else {
-            // Native SOL SystemProgram Transfer Instruction (Type 2)
-            $lamports = (int) $params['lamports'];
-            $instructionData = pack('V', 2).pack('P', $lamports);
-
-            $systemProgram = str_pad(Base58::decode('11111111111111111111111111111111'), 32, "\x00", STR_PAD_LEFT);
-            $accountKeys = [$fromPub, $toPub, $systemProgram];
-            $header = "\x01\x00\x01";
-
-            $accountsPayload = self::compactU16(count($accountKeys)).implode('', $accountKeys);
-            $compiledInstruction = chr(2)."\x02\x00\x01".self::compactU16(strlen($instructionData)).$instructionData;
-            $instructionsPayload = self::compactU16(1).$compiledInstruction;
+            $writable[$to] = true;
+            $instructions[] = [self::SYSTEM, [$payer, $to], pack('V', 2).self::amount($params['lamports'])];
         }
 
-        $message = $header.$accountsPayload.$recentBlockhash.$instructionsPayload;
-        $signature = sodium_crypto_sign_detached($message, $secretKey);
+        $keys = $writable;
+        foreach ($instructions as [$program, $accounts]) {
+            foreach ([...$accounts, $program] as $account) {
+                $keys[$account] = true;
+            }
+        }
+        if (count($keys) > 64) {
+            throw new RuntimeException('Too many Solana transaction accounts.');
+        }
+        $addresses = array_keys($keys);
+        $index = array_flip($addresses);
+        $message = "\x01\x00".chr(count($keys) - count($writable)).self::compactU16(count($keys));
+        foreach ($addresses as $address) {
+            $message .= self::bytes($address);
+        }
+        $message .= self::bytes($params['recent_blockhash']).self::compactU16(count($instructions));
+        foreach ($instructions as [$program, $accounts, $data]) {
+            $message .= chr($index[$program]).self::compactU16(count($accounts));
+            foreach ($accounts as $account) {
+                $message .= chr($index[$account]);
+            }
+            $message .= self::compactU16(strlen($data)).$data;
+        }
+        if (strlen($message) + 65 > 1232) {
+            throw new RuntimeException('Solana transaction exceeds 1232 bytes.');
+        }
 
-        $serializedTx = self::compactU16(1).$signature.$message;
+        return $message;
+    }
 
-        return base64_encode($serializedTx);
+    private static function amount(string $value): string
+    {
+        if (! ctype_digit($value) || bccomp($value, '0', 0) <= 0 || bccomp($value, '18446744073709551615', 0) > 0) {
+            throw new InvalidArgumentException('Expected a positive u64 transfer amount.');
+        }
+
+        return str_pad(gmp_export(gmp_init($value, 10), 1, GMP_LSW_FIRST), 8, "\0");
+    }
+
+    private static function bytes(string $address): string
+    {
+        $bytes = Base58::decode($address);
+        if (strlen($bytes) !== 32) {
+            throw new InvalidArgumentException('Expected a 32-byte Solana address or blockhash.');
+        }
+
+        return $bytes;
     }
 
     public static function compactU16(int $val): string
     {
-        $out = '';
-        while ($val >= 0x80) {
-            $out .= chr(($val & 0x7F) | 0x80);
-            $val >>= 7;
+        if ($val < 0 || $val > 65535) {
+            throw new InvalidArgumentException('Invalid compact u16.');
         }
-        $out .= chr($val & 0x7F);
+        $encoded = '';
+        do {
+            $byte = $val & 127;
+            $val >>= 7;
+            $encoded .= chr($val ? $byte | 128 : $byte);
+        } while ($val);
 
-        return $out;
+        return $encoded;
     }
 
     public static function deriveAssociatedTokenAccount(string $walletAddress, string $mintAddress): string
     {
-        $walletPub = Base58::decode($walletAddress);
-        $mintPub = Base58::decode($mintAddress);
-        $tokenProgram = Base58::decode('TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA');
-        $ataProgram = Base58::decode('ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL');
-
-        // Seeds: [wallet, token_program, mint]
+        $seeds = self::bytes($walletAddress).self::bytes(self::TOKEN).self::bytes($mintAddress);
+        $suffix = self::bytes(self::ASSOCIATED).'ProgramDerivedAddress';
         for ($bump = 255; $bump >= 0; $bump--) {
-            $buffer = $walletPub.$tokenProgram.$mintPub.chr($bump).$ataProgram.'ProgramDerivedAddress';
-            $hash = hash('sha256', $buffer, true);
-
-            // Check if off ed25519 curve
-            return Base58::encode($hash);
+            $hash = hash('sha256', $seeds.chr($bump).$suffix, true);
+            if (! self::isOnCurve($hash)) {
+                return Base58::encode($hash);
+            }
         }
+        throw new RuntimeException('Unable to derive associated token account.');
+    }
 
-        return '';
+    /** Solana tests Edwards decompression, including points outside the prime-order subgroup. */
+    private static function isOnCurve(string $encoded): bool
+    {
+        $encoded[31] = chr(ord($encoded[31]) & 127);
+        $p = gmp_sub(gmp_pow(2, 255), 19);
+        $y = gmp_import($encoded, 1, GMP_LSW_FIRST);
+        $yy = gmp_mod($y * $y, $p);
+        // x² = 121666(y² - 1)/(121666 - 121665y²). Multiplying by the squared denominator preserves residuosity.
+        $denominator = 121666 - 121665 * $yy;
+
+        return gmp_legendre(121666 * ($yy - 1) * $denominator, $p) >= 0;
     }
 }

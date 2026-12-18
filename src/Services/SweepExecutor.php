@@ -4,6 +4,7 @@ namespace BlockchainSdk\Services;
 
 use BlockchainSdk\Contracts\NetworkDriverInterface;
 use BlockchainSdk\Drivers\Evm\EvmDriver;
+use BlockchainSdk\Drivers\Solana\SolanaDriver;
 use BlockchainSdk\DTOs\SweepResult;
 
 class SweepExecutor
@@ -25,7 +26,15 @@ class SweepExecutor
         $sponsorshipTxHash = null;
         $sponsorshipFee = '0';
 
-        // 1. Non-EVM tokens with gas sponsorship (e.g. Solana, TRON)
+        if ($driver instanceof SolanaDriver) {
+            $result = $driver->trackedSweep($fromPrivateKey, $toVaultAddress, $tokenContract, $amount, $masterGasPrivateKey);
+            $funding = $result->meta['funding'] ?? false;
+            $sweepFee = $funding ? '0' : ($result->feeSpent() ?? '0');
+            $sponsorshipFee = $funding ? ($result->feeSpent() ?? '0') : ($result->meta['sponsorship_fee'] ?? '0');
+
+            return new SweepResult($result, $sweepFee, $sponsorshipFee, $funding ? $result->txHash : ($result->meta['sponsorship_tx_hash'] ?? null), bcadd($sweepFee, $sponsorshipFee, 9));
+        }
+
         if ($tokenContract && $masterGasPrivateKey && ! $isEvmNetwork && ! $driver instanceof EvmDriver) {
             $transaction = $driver->sweepTokenWithGasSponsorship(
                 $fromPrivateKey,

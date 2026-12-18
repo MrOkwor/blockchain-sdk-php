@@ -16,9 +16,9 @@ return new class extends Migration
             $table->string('to_vault_address', 128);
             $table->string('token_symbol', 32)->default('NATIVE');
             $table->string('token_contract', 128)->nullable();
-            $table->decimal('amount', 24, 8);
+            $table->decimal('amount', 25, 9);
             $table->string('tx_hash', 128)->unique();
-            $table->decimal('fee_spent', 24, 8)->default(0);
+            $table->decimal('fee_spent', 25, 9)->default(0);
             $table->string('status', 32)->default('completed')->index();
             $table->boolean('is_credited')->default(false);
             $table->timestamp('credited_at')->nullable();

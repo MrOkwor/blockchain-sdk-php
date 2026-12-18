@@ -5,9 +5,15 @@ namespace BlockchainSdk\Tests;
 use BlockchainSdk\Crypto\Base58;
 use BlockchainSdk\Drivers\Bitcoin\BitcoinDriver;
 use BlockchainSdk\Drivers\Evm\EvmDriver;
+use BlockchainSdk\Drivers\Evm\EvmWalletGenerator;
 use BlockchainSdk\Drivers\Solana\SolanaDriver;
 use BlockchainSdk\Drivers\Tron\TronDriver;
+use BlockchainSdk\Drivers\Tron\TronWalletGenerator;
+use BlockchainSdk\DTOs\TokenBalance;
+use BlockchainSdk\DTOs\TransactionReceipt;
+use BlockchainSdk\DTOs\TransactionResult;
 use BlockchainSdk\Http\RpcClient;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use ReflectionProperty;
 
@@ -54,13 +60,13 @@ class IncomingTransactionsTest extends TestCase
         $this->assertSame('a9059cbb'.str_pad(substr($recipient, 2), 64, '0', STR_PAD_LEFT).str_pad('f4240', 64, '0', STR_PAD_LEFT), $gasEstimate['data']);
     }
 
-    #[\PHPUnit\Framework\Attributes\DataProvider('erc20FeeCases')]
+    #[DataProvider('erc20FeeCases')]
     public function test_erc20_sweep_uses_the_actual_transfer_and_exact_final_quote(
         array $prices, array $balances, array $expectedTopUps, ?string $error = null,
     ): void {
         $key = str_pad('1', 64, '0', STR_PAD_LEFT);
         $sponsor = str_pad('2', 64, '0', STR_PAD_LEFT);
-        $generator = new \BlockchainSdk\Drivers\Evm\EvmWalletGenerator;
+        $generator = new EvmWalletGenerator;
         $sender = $generator->privateKeyToAddress($key);
         $recipient = '0x'.str_repeat('2', 40);
         $token = '0x'.str_repeat('3', 40);
@@ -103,10 +109,10 @@ class IncomingTransactionsTest extends TestCase
             ->onlyMethods(['sendTransaction', 'waitForTransactionReceipt'])->getMock();
         (new ReflectionProperty(EvmDriver::class, 'rpc'))->setValue($driver, $rpc);
         $driver->method('waitForTransactionReceipt')->willReturnCallback(
-            static fn (string $hash) => new \BlockchainSdk\DTOs\TransactionReceipt($hash, 100, '21000', '1', true, raw: ['status' => '0x1'])
+            static fn (string $hash) => new TransactionReceipt($hash, 100, '21000', '1', true, raw: ['status' => '0x1'])
         );
         $attempts = [];
-        $driver->method('sendTransaction')->willReturnCallback(function (array $params) use (&$attempts, &$lastPrice, $sender, $token, $data): \BlockchainSdk\DTOs\TransactionResult {
+        $driver->method('sendTransaction')->willReturnCallback(function (array $params) use (&$attempts, &$lastPrice, $sender, $token, $data): TransactionResult {
             $this->assertSame((string) hexdec($lastPrice), $params['gas_price']);
             if ($params['to'] === $sender) {
                 $params['before_sign']();
@@ -114,13 +120,13 @@ class IncomingTransactionsTest extends TestCase
                 $hash = '0x'.str_repeat(dechex(count($attempts)), 64);
                 $params['before_broadcast']($hash);
 
-                return new \BlockchainSdk\DTOs\TransactionResult(true, $hash);
+                return new TransactionResult(true, $hash);
             }
             $this->assertSame($token, $params['to']);
             $this->assertSame($data, $params['data']);
             $this->assertSame(84002, $params['gas_limit']);
 
-            return new \BlockchainSdk\DTOs\TransactionResult(true, 'sweep');
+            return new TransactionResult(true, 'sweep');
         });
 
         $result = $driver->sweepTokenWithGasSponsorship($key, $sponsor, $recipient, $token, '100');
@@ -153,7 +159,7 @@ class IncomingTransactionsTest extends TestCase
         $recipient = '0x'.str_repeat('2', 40);
         $token = '0x'.str_repeat('3', 40);
         $chain = random_int(100000, PHP_INT_MAX);
-        $sender = (new \BlockchainSdk\Drivers\Evm\EvmWalletGenerator)->privateKeyToAddress($key);
+        $sender = (new EvmWalletGenerator)->privateKeyToAddress($key);
         $file = sys_get_temp_dir().DIRECTORY_SEPARATOR.'blockchainsdk_evm_funding_'.$chain.'_'.strtolower($sender).'.state';
         $hash = '0x'.str_repeat('b', 64);
         $rpc = $this->createMock(RpcClient::class);
@@ -166,10 +172,10 @@ class IncomingTransactionsTest extends TestCase
         $driver = $this->getMockBuilder(EvmDriver::class)->setConstructorArgs([['chain_id' => $chain]])
             ->onlyMethods(['sendTransaction', 'waitForTransactionReceipt'])->getMock();
         (new ReflectionProperty(EvmDriver::class, 'rpc'))->setValue($driver, $rpc);
-        $driver->expects($this->once())->method('sendTransaction')->willReturnCallback(static function (array $params) use ($hash): \BlockchainSdk\DTOs\TransactionResult {
+        $driver->expects($this->once())->method('sendTransaction')->willReturnCallback(static function (array $params) use ($hash): TransactionResult {
             $params['before_broadcast']($hash);
 
-            return new \BlockchainSdk\DTOs\TransactionResult(true, $hash);
+            return new TransactionResult(true, $hash);
         });
         $driver->expects($this->once())->method('waitForTransactionReceipt')->with($hash)->willReturn(null);
 
@@ -263,14 +269,14 @@ class IncomingTransactionsTest extends TestCase
         $this->assertSame($hash, $result->txHash);
     }
 
-    #[\PHPUnit\Framework\Attributes\DataProvider('tronSweepCases')]
+    #[DataProvider('tronSweepCases')]
     public function test_tron_sweep_checks_activation_simulation_and_funding(
         bool $inactive, array $returnValue, string $execution, bool $matches, bool $pending, array $amounts, bool $success
     ): void {
         $key = str_pad('1', 64, '0', STR_PAD_LEFT);
         $hex = '418840e6c55b9ada3265940315e6b7201a1d07f772';
         $address = Base58::encodeCheck(hex2bin($hex));
-        $sender = (new \BlockchainSdk\Drivers\Tron\TronWalletGenerator)->privateKeyToAddress($key);
+        $sender = (new TronWalletGenerator)->privateKeyToAddress($key);
         $senderHex = bin2hex(Base58::decodeCheck($sender));
         $event = [
             'address' => substr($hex, 2),
@@ -306,23 +312,23 @@ class IncomingTransactionsTest extends TestCase
         $driver = $this->getMockBuilder(TronDriver::class)->setConstructorArgs([[]])
             ->onlyMethods(['getBalance', 'sendTransaction', 'waitForTransactionReceipt'])->getMock();
         (new ReflectionProperty(TronDriver::class, 'rpc'))->setValue($driver, $rpc);
-        $driver->method('getBalance')->willReturn(new \BlockchainSdk\DTOs\TokenBalance('TRX', '100000', '0.1', 6));
+        $driver->method('getBalance')->willReturn(new TokenBalance('TRX', '100000', '0.1', 6));
         $driver->method('waitForTransactionReceipt')->willReturnCallback(static function () use (&$order, $pending) {
             $order[] = 'funding-receipt';
 
-            return $pending ? null : new \BlockchainSdk\DTOs\TransactionReceipt('funding', 1, '0', '1', true);
+            return $pending ? null : new TransactionReceipt('funding', 1, '0', '1', true);
         });
         $funding = [];
         $driver->expects($this->exactly(count($amounts) + (int) $success))->method('sendTransaction')
-            ->willReturnCallback(function (array $params) use (&$funding): \BlockchainSdk\DTOs\TransactionResult {
+            ->willReturnCallback(function (array $params) use (&$funding): TransactionResult {
                 if (isset($params['amount_sun'])) {
                     $funding[] = $params['amount_sun'];
 
-                    return new \BlockchainSdk\DTOs\TransactionResult(true, 'funding');
+                    return new TransactionResult(true, 'funding');
                 }
                 $this->assertSame(1150000, $params['fee_limit']);
 
-                return new \BlockchainSdk\DTOs\TransactionResult(true, 'sweep');
+                return new TransactionResult(true, 'sweep');
             });
 
         $result = $driver->sweepTokenWithGasSponsorship($key, $key, $address, $address, '1000000');
@@ -332,7 +338,7 @@ class IncomingTransactionsTest extends TestCase
             $this->assertSame(['wallet/getaccount', 'funding-receipt', 'wallet/triggerconstantcontract'], array_slice($order, 0, 3));
         }
 
-        $confirmed = new \BlockchainSdk\DTOs\TransactionReceipt('sweep', 1, '0', '1', true, [$event], ['receipt' => ['result' => 'SUCCESS']]);
+        $confirmed = new TransactionReceipt('sweep', 1, '0', '1', true, [$event], ['receipt' => ['result' => 'SUCCESS']]);
         $this->assertSame($matches, $driver->confirmsTokenSweep($confirmed, $address, $sender, $address, '1000000'));
     }
 
@@ -499,14 +505,13 @@ class IncomingTransactionsTest extends TestCase
 
     public function test_solana_driver_detects_spl_token_transfers(): void
     {
-        $rpc = $this->createMock(RpcClient::class);
+        $rpc = $this->createStub(RpcClient::class);
 
         $tokenAccount = 'SolTokenAccount11111111111111111111111111111';
         $ownerAddress = 'SolOwnerAddress11111111111111111111111111111';
         $mintContract = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
 
-        $rpc->expects($this->any())
-            ->method('call')
+        $rpc->method('call')
             ->willReturnCallback(function (string $method) use ($tokenAccount, $ownerAddress, $mintContract) {
                 if ($method === 'getTokenAccountsByOwner') {
                     return [
@@ -590,11 +595,10 @@ class IncomingTransactionsTest extends TestCase
 
     public function test_solana_driver_detects_native_sol_transfers(): void
     {
-        $rpc = $this->createMock(RpcClient::class);
+        $rpc = $this->createStub(RpcClient::class);
         $ownerAddress = 'SolOwnerAddress11111111111111111111111111111';
 
-        $rpc->expects($this->any())
-            ->method('call')
+        $rpc->method('call')
             ->willReturnCallback(function (string $method) use ($ownerAddress) {
                 if ($method === 'getSignaturesForAddress') {
                     return [

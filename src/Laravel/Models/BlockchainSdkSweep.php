@@ -18,6 +18,19 @@ class BlockchainSdkSweep extends Model
         'credited_at' => 'datetime',
     ];
 
+    public function getCasts(): array
+    {
+        $casts = parent::getCasts();
+        if (($this->attributes['network'] ?? null) === 'solana') {
+            $casts['fee_spent'] = 'decimal:9';
+            if (empty($this->attributes['token_contract'])) {
+                $casts['amount'] = 'decimal:9';
+            }
+        }
+
+        return $casts;
+    }
+
     public function wallet(): BelongsTo
     {
         return $this->belongsTo(BlockchainSdkWallet::class, 'wallet_id');

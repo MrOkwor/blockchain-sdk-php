@@ -18,6 +18,7 @@ use BlockchainSdk\Laravel\Models\BlockchainSdkDeposit;
 use BlockchainSdk\Laravel\Models\BlockchainSdkSweep;
 use BlockchainSdk\Laravel\Models\BlockchainSdkWallet;
 use Dotenv\Dotenv;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\Event;
 use Symfony\Component\Console\Tester\CommandTester;
@@ -36,6 +37,65 @@ class LaravelNativeNetworksTest extends TestCase
         foreach (['wallets', 'deposits', 'sweeps'] as $name) {
             (require __DIR__.'/../database/migrations/create_blockchainsdk_'.$name.'_table.php.stub')->up();
         }
+    }
+
+    private function solanaCommand(SolanaRpcFake $rpc): CommandTester
+    {
+        $rpc->confirm = false;
+        $rpc->balance = 5000000;
+        $rpc->amounts = ['1000000'];
+        Blockchain::swap(new BlockchainManager(['networks' => ['solana' => $rpc->config() + ['tokens' => ['USDC' => ['name' => 'USD Coin', 'contract' => $rpc->mint]]]],
+            'master_wallets' => ['solana' => $rpc->vault]]));
+        BlockchainSdkWallet::create(['network' => 'solana', 'address' => $rpc->owner, 'private_key' => $rpc->key, 'balance' => '1', 'is_active' => true]);
+        $command = new SweepCommand;
+        $command->setLaravel($this->app);
+
+        return new CommandTester($command);
+    }
+
+    public function test_solana_reconciles_a_pending_sweep_with_a_zero_balance_once(): void
+    {
+        Event::fake([WalletSwept::class]);
+        $rpc = new SolanaRpcFake;
+        $command = $this->solanaCommand($rpc);
+        $options = ['network' => 'solana', '--token' => 'USDC', '--credit' => true];
+        $deposit = BlockchainSdkDeposit::create(['wallet_id' => BlockchainSdkWallet::sole()->id, 'network' => 'solana',
+            'to_address' => $rpc->owner, 'tx_hash' => 'deposit', 'token_contract' => $rpc->mint, 'amount' => '1', 'block_number' => 100, 'status' => 'credited']);
+        $command->execute($options);
+        $this->assertSame(1, BlockchainSdkSweep::count(), $command->getDisplay());
+        $sweep = BlockchainSdkSweep::sole();
+        $this->assertSame('pending', $sweep->status);
+        $this->assertFalse($sweep->is_credited);
+        $this->assertFalse($deposit->fresh()->is_swept);
+        Event::assertNotDispatched(WalletSwept::class);
+        $rpc->amounts = [];
+        $command->execute($options);
+        $this->assertSame('pending', $sweep->fresh()->status);
+        $rpc->confirmHash($sweep->tx_hash);
+        $command->execute($options);
+        $this->assertSame('completed', $sweep->fresh()->status, $command->getDisplay());
+        $this->assertTrue($sweep->fresh()->is_credited);
+        $this->assertSame('1.00000000', $sweep->fresh()->amount);
+        $this->assertSame('0.000007001', $sweep->fresh()->fee_spent);
+        $this->assertTrue($deposit->fresh()->is_swept);
+        $command->execute($options);
+        Event::assertDispatchedTimes(WalletSwept::class, 1);
+        $this->assertCount(1, $rpc->sent);
+    }
+
+    public function test_expired_solana_attempt_is_failed_without_credit(): void
+    {
+        Event::fake([WalletSwept::class]);
+        $rpc = new SolanaRpcFake;
+        $command = $this->solanaCommand($rpc);
+        $options = ['network' => 'solana', '--token' => 'USDC', '--credit' => true];
+        $command->execute($options);
+        $rpc->height = 151;
+        $command->execute($options);
+        $this->assertSame('failed', BlockchainSdkSweep::sole()->status, $command->getDisplay());
+        $this->assertFalse(BlockchainSdkSweep::sole()->is_credited);
+        $this->assertCount(1, $rpc->sent);
+        Event::assertNotDispatched(WalletSwept::class);
     }
 
     private function wallet(): BlockchainSdkWallet
@@ -228,7 +288,7 @@ class LaravelNativeNetworksTest extends TestCase
                 $cacheKey = 'blockchainsdk:tron-sweep:'.hash('sha256', 'tron:'.$wallet->address).':funding';
                 if (++$attempts === 1) {
                     $recordFunding('funding', $signed);
-                    $this->assertSame($signed, \Illuminate\Support\Facades\Cache::get($cacheKey)['signed']);
+                    $this->assertSame($signed, Cache::get($cacheKey)['signed']);
 
                     return new TransactionResult(false, errorMessage: 'Funding confirmation pending.');
                 }

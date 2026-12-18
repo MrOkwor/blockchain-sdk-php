@@ -28,13 +28,11 @@ class SolanaWalletGenerator implements WalletGeneratorInterface
     public function privateKeyToAddress(string $privateKey): string
     {
         $privKeyBin = Base58::decode($privateKey);
-        if (strlen($privKeyBin) === 64) {
-            $pubKeyBin = substr($privKeyBin, 32);
-        } else {
-            $keypair = sodium_crypto_sign_seed_keypair($privKeyBin);
-            $pubKeyBin = sodium_crypto_sign_publickey($keypair);
+        $pair = sodium_crypto_sign_seed_keypair(substr($privKeyBin, 0, 32));
+        if (strlen($privKeyBin) !== 32 && ! hash_equals(sodium_crypto_sign_secretkey($pair), $privKeyBin)) {
+            throw new \InvalidArgumentException('Invalid Solana secret key.');
         }
 
-        return Base58::encode($pubKeyBin);
+        return Base58::encode(sodium_crypto_sign_publickey($pair));
     }
 }

@@ -5,6 +5,8 @@ namespace BlockchainSdk\Laravel\Commands;
 use App\Models\BlockchainSdkDeposit;
 use App\Models\BlockchainSdkSweep;
 use App\Models\BlockchainSdkWallet;
+use BlockchainSdk\Drivers\Solana\SolanaDriver;
+use BlockchainSdk\Drivers\Solana\SolanaWalletGenerator;
 use BlockchainSdk\Drivers\Tron\TronDriver;
 use BlockchainSdk\DTOs\TransactionReceipt;
 use BlockchainSdk\DTOs\TransactionResult;
@@ -133,12 +135,19 @@ class SweepCommand extends Command
 
         foreach ($wallets as $wallet) {
             $tronKey = 'blockchainsdk:tron-sweep:'.hash('sha256', $network.':'.$wallet->address);
-            $lock = $isTron ? Cache::lock($tronKey.':lock', 600) : null;
+            $lock = $driver instanceof SolanaDriver ? Cache::lock('blockchainsdk:solana-command:'.$wallet->address, 600) : ($isTron ? Cache::lock($tronKey.':lock', 600) : null);
             if ($lock && ! $lock->get()) {
                 continue;
             }
 
             try {
+                if ($driver instanceof SolanaDriver) {
+                    if ($this->sweepSolana($driver, $wallet, $network, $masterVault, $tokenContract, $tokenSymbol, $gasKey, $sweepModel, $depositModel, $shouldCredit)) {
+                        $sweptCount++;
+                    }
+
+                    continue;
+                }
                 $pendingTransfer = $isTron ? Cache::get($tronKey.':transfer') : null;
                 $pendingFunding = $isTron ? Cache::get($tronKey.':funding') : null;
                 if ($isTron && ! $tronToken) {
@@ -336,6 +345,84 @@ class SweepCommand extends Command
         $this->info("Sweep pass complete. Swept {$sweptCount} sub-wallets.");
 
         return self::SUCCESS;
+    }
+
+    private function sweepSolana(SolanaDriver $driver, Model $wallet, string $network, string $vault, ?string $mint, string $symbol, ?string $gasKey, string $sweepModel, string $depositModel, bool $credit): bool
+    {
+        $address = $wallet->address;
+        if ((new SolanaWalletGenerator)->privateKeyToAddress($wallet->private_key) !== $address) {
+            throw new \RuntimeException('Solana signing key does not match the wallet.');
+        }
+        $pending = $driver->hasPendingSweep($address, $mint);
+        if (! $pending) {
+            if ($driver->hasPendingTransfer($address) || $sweepModel::where('wallet_id', $wallet->id)->where('status', 'pending')->exists()) {
+                $this->warn('Unresolved Solana transfer for '.$address);
+
+                return false;
+            }
+            if (! $mint) {
+                foreach (Blockchain::getSupportedTokens($network) as $token) {
+                    if ($driver->hasPendingSweep($address, $token['contract']) || bccomp($driver->getBalance($address, $token['contract'])->balanceRaw, '0', 0) > 0) {
+                        return false;
+                    }
+                }
+            }
+            if (bccomp($driver->getBalance($address, $mint)->balanceRaw, '0', 0) === 0) {
+                return false;
+            }
+        }
+        $record = function (array $attempt) use ($sweepModel, $wallet, $network, $address, $vault, $symbol, $mint): void {
+            $sweepModel::firstOrCreate(['tx_hash' => $attempt['hash']], [
+                'wallet_id' => $wallet->id, 'network' => $network, 'from_address' => $address, 'to_vault_address' => $vault,
+                'token_symbol' => $symbol, 'token_contract' => $mint, 'amount' => $attempt['amount'], 'status' => 'pending',
+            ]);
+        };
+        $result = $driver->trackedSweep($wallet->private_key, $vault, $mint, null, $gasKey, $record);
+        if ($result->meta['pending'] ?? false) {
+            $this->line("Awaiting Solana confirmation for {$result->txHash}.");
+
+            return false;
+        }
+        if (! $result->txHash || ($result->meta['funding'] ?? false)) {
+            $this->warn($result->errorMessage ?? 'SOL funding incomplete.');
+
+            return false;
+        }
+        $receipt = $result->receipt;
+        $completed = DB::transaction(function () use ($result, $receipt, $sweepModel, $credit, $depositModel, $wallet, $mint): ?Model {
+            $row = $sweepModel::where('tx_hash', $result->txHash)->lockForUpdate()->firstOrFail();
+            if ($row->status !== 'pending') {
+                return null;
+            }
+            if (! $result->success || ! $receipt?->isSuccessful || $receipt->txHash !== $result->txHash) {
+                $row->update(['status' => 'failed', 'fee_spent' => $receipt?->feeSpent() ?? '0']);
+
+                return null;
+            }
+            $row->update(['status' => 'completed', 'fee_spent' => $receipt->feeSpent(), 'is_credited' => $credit, 'credited_at' => $credit ? now() : null]);
+            if (class_exists($depositModel)) {
+                $remaining = $mint ? $result->meta['amount'] : bcadd($result->meta['amount'], $receipt->feeSpent(), 9);
+                $deposits = $depositModel::where('wallet_id', $wallet->id)->where('is_swept', false)->where('token_contract', $mint)
+                    ->whereIn('status', ['confirmed', 'credited'])->where('block_number', '<', $receipt->blockNumber)
+                    ->orderBy('block_number')->orderBy('id')->lockForUpdate()->get();
+                foreach ($deposits as $deposit) {
+                    if (bccomp($deposit->amount, $remaining, 9) > 0) {
+                        break;
+                    }
+                    $remaining = bcsub($remaining, $deposit->amount, 9);
+                    $deposit->update(['is_swept' => true, 'sweep_tx_hash' => $result->txHash, 'status' => 'swept', 'swept_at' => now()]);
+                }
+            }
+
+            return $row;
+        });
+        $driver->completeSweep($address, $result->txHash);
+        if (! $completed) {
+            return false;
+        }
+        event(new WalletSwept($completed));
+
+        return true;
     }
 
     private function recordTronAttempt(string $key, array $attempt): void
