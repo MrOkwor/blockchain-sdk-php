@@ -57,7 +57,31 @@ class IncomingTransactionsTest extends TestCase
         ]);
 
         $this->assertSame($contract, $gasEstimate['to']);
-        $this->assertSame('a9059cbb'.str_pad(substr($recipient, 2), 64, '0', STR_PAD_LEFT).str_pad('f4240', 64, '0', STR_PAD_LEFT), $gasEstimate['data']);
+        $this->assertSame('0xa9059cbb'.str_pad(substr($recipient, 2), 64, '0', STR_PAD_LEFT).str_pad('f4240', 64, '0', STR_PAD_LEFT), $gasEstimate['data']);
+    }
+
+    public function test_evm_estimation_normalizes_user_supplied_calldata(): void
+    {
+        $data = 'a9059cbb'.str_repeat('0', 128);
+        foreach (['', '0x', '0X'] as $prefix) {
+            $estimate = null;
+            $rpc = $this->createMock(RpcClient::class);
+            $rpc->expects($this->once())->method('call')->with('eth_estimateGas')
+                ->willReturnCallback(function (string $method, array $params) use (&$estimate): array {
+                    $estimate = $params[0]['data'];
+                    throw new \RuntimeException('execution reverted');
+                });
+            $driver = new EvmDriver([]);
+            $this->injectRpc($driver, $rpc);
+            $driver->sendTransaction([
+                'private_key' => str_pad('1', 64, '0', STR_PAD_LEFT),
+                'to' => '0x'.str_repeat('1', 40),
+                'gas_price' => '1',
+                'value' => '0',
+                'data' => $prefix.$data,
+            ]);
+            $this->assertSame('0x'.$data, $estimate);
+        }
     }
 
     #[DataProvider('erc20FeeCases')]

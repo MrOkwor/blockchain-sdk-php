@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [v1.2.7]
+
+### Fixed
+
+- Normalize ERC-20 calldata to one `0x` prefix for direct transfer and sweep gas estimates on strict EVM RPC providers.
+
 ## [v1.2.5] - 2026-12-05
 
 ### Fixed

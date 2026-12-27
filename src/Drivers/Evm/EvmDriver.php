@@ -192,7 +192,7 @@ class EvmDriver implements NetworkDriverInterface
                     'value' => '0x'.gmp_strval(gmp_init($params['value'] ?? '0', 10), 16),
                 ];
                 if (! empty($params['data'])) {
-                    $estimateParams['data'] = $params['data'];
+                    $estimateParams['data'] = '0x'.EvmTransactionSigner::strip0x($params['data']);
                 }
                 $estRes = $this->rpc->call('eth_estimateGas', [$estimateParams]);
                 $estimatedGas = hexdec($estRes['result'] ?? '0x0');
@@ -367,7 +367,7 @@ class EvmDriver implements NetworkDriverInterface
         return [
             'from' => $from,
             'to' => $token,
-            'data' => '0x'.EvmTransactionSigner::buildErc20TransferData($recipient, $amount),
+            'data' => '0x'.EvmTransactionSigner::strip0x(EvmTransactionSigner::buildErc20TransferData($recipient, $amount)),
             'value' => '0x0',
             'gasPrice' => '0x0',
         ];
