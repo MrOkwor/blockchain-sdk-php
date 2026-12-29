@@ -6,9 +6,9 @@ class Bech32
 {
     const CHARSET = 'qpzry9x8gf2tvdw0s3jn54khce6mua7l';
 
-    public static function encode(string $hrp, array $data): string
+    public static function encode(string $hrp, array $data, bool $bech32m = false): string
     {
-        $combined = array_merge($data, self::createChecksum($hrp, $data));
+        $combined = array_merge($data, self::createChecksum($hrp, $data, $bech32m));
         $result = $hrp.'1';
         foreach ($combined as $val) {
             $result .= self::CHARSET[$val];
@@ -21,11 +21,15 @@ class Bech32
     {
         $data = array_merge([$version], self::convertBits(unpack('C*', $program), 8, 5, true));
 
-        return self::encode($hrp, $data);
+        return self::encode($hrp, $data, $version !== 0);
     }
 
-    public static function decode(string $bech): ?array
+    public static function decode(string $bech, bool $bech32m = false): ?array
     {
+        if (strtolower($bech) !== $bech && strtoupper($bech) !== $bech) {
+            return null;
+        }
+        $bech = strtolower($bech);
         $pos = strrpos($bech, '1');
         if ($pos === false || $pos < 1 || $pos + 7 > strlen($bech) || strlen($bech) > 90) {
             return null;
@@ -41,16 +45,16 @@ class Bech32
             $data[] = $d;
         }
 
-        if (! self::verifyChecksum($hrp, $data)) {
+        if (! self::verifyChecksum($hrp, $data, $bech32m)) {
             return null;
         }
 
         return [$hrp, array_slice($data, 0, count($data) - 6)];
     }
 
-    private static function verifyChecksum(string $hrp, array $data): bool
+    private static function verifyChecksum(string $hrp, array $data, bool $bech32m): bool
     {
-        return self::polymod(array_merge(self::hrpExpand($hrp), $data)) === 1;
+        return self::polymod(array_merge(self::hrpExpand($hrp), $data)) === ($bech32m ? 0x2bc830a3 : 1);
     }
 
     private static function polymod(array $values): int
@@ -84,10 +88,10 @@ class Bech32
         return $ret;
     }
 
-    private static function createChecksum(string $hrp, array $data): array
+    private static function createChecksum(string $hrp, array $data, bool $bech32m): array
     {
         $values = array_merge(self::hrpExpand($hrp), $data, [0, 0, 0, 0, 0, 0]);
-        $mod = self::polymod($values) ^ 1;
+        $mod = self::polymod($values) ^ ($bech32m ? 0x2bc830a3 : 1);
         $ret = [];
         for ($i = 0; $i < 6; $i++) {
             $ret[] = ($mod >> 5 * (5 - $i)) & 31;

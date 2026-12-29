@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [v1.2.8]
+
+### Fixed
+
+- Bitcoin mainnet validation and payment construction now share one decoder for P2PKH, P2SH, P2WPKH, P2WSH and P2TR destinations.
+- Fixed Bitcoin withdrawals preserve the requested satoshis. Full sweeps spend confirmed inputs less the single-output fee.
+- Bitcoin fees now account for script sizes, input count and CompactSize lengths. The default fee rate is 20 sat/vB and the dust relay rate defaults to 3 sat/vB.
+- Invalid inputs, missing funds, dust, RPC, signing and broadcast failures now produce distinct errors. Pass BTC as a decimal string or satoshis as an integer.
+
 ## [v1.2.7]
 
 ### Fixed

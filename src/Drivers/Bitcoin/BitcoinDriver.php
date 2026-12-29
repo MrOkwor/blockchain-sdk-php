@@ -3,9 +3,8 @@
 namespace BlockchainSdk\Drivers\Bitcoin;
 
 use BlockchainSdk\Contracts\NetworkDriverInterface;
-use BlockchainSdk\Crypto\Base58;
-use BlockchainSdk\Crypto\Bech32;
 use BlockchainSdk\Crypto\Decimal;
+use BlockchainSdk\Crypto\Secp256k1;
 use BlockchainSdk\DTOs\Keypair;
 use BlockchainSdk\DTOs\TokenBalance;
 use BlockchainSdk\DTOs\TransactionReceipt;
@@ -23,8 +22,14 @@ class BitcoinDriver implements NetworkDriverInterface
 
     private array $rpcNodes;
 
+    private int $feeRate;
+
+    private int $dustRelayRate;
+
     public function __construct(array $config)
     {
+        $this->feeRate = BitcoinTransactionBuilder::integer($config['fee_rate'] ?? 20, 100000000, 'Invalid Bitcoin fee rate.');
+        $this->dustRelayRate = BitcoinTransactionBuilder::integer($config['dust_relay_rate'] ?? 3, 100000000, 'Invalid Bitcoin dust relay rate.');
         $this->generator = new BitcoinWalletGenerator;
         $this->signer = new BitcoinTransactionSigner;
         $this->rpcNodes = $config['rpc_nodes'] ?? ['https://blockstream.info/api', 'https://mempool.space/api'];
@@ -43,29 +48,7 @@ class BitcoinDriver implements NetworkDriverInterface
 
     public function validateAddress(string $address): bool
     {
-        // 1. Native SegWit (Bech32/Bech32m, e.g. bc1q... or bc1p...)
-        if (str_starts_with($address, 'bc1') || str_starts_with($address, 'tb1')) {
-            try {
-                $decoded = Bech32::decode($address);
-
-                return $decoded !== null && in_array($decoded[0], ['bc', 'tb']);
-            } catch (\Throwable $e) {
-                return false;
-            }
-        }
-
-        // 2. Legacy / P2SH (Base58Check, e.g. 1... or 3...)
-        if (preg_match('/^[13][a-km-zA-HJ-NP-Z1-9]{25,34}$/', $address)) {
-            try {
-                $decoded = Base58::decodeCheck($address);
-
-                return strlen($decoded) === 21;
-            } catch (\Throwable $e) {
-                return false;
-            }
-        }
-
-        return false;
+        return BitcoinTransactionSigner::addressToScriptPubKey($address) !== null;
     }
 
     public function getBalance(string $address, ?string $tokenContract = null): TokenBalance
@@ -89,71 +72,82 @@ class BitcoinDriver implements NetworkDriverInterface
 
     public function fetchUtxos(string $address): array
     {
-        try {
-            return $this->rpc->get("address/{$address}/utxo") ?? [];
-        } catch (\Throwable $e) {
-            return [];
+        $rows = $this->rpc->get("address/{$address}/utxo");
+        if (! array_is_list($rows)) {
+            throw new \RuntimeException('Malformed Bitcoin UTXO response.');
         }
+
+        return array_values(array_filter($rows, static fn (array $row): bool => ($row['status']['confirmed'] ?? false) === true));
     }
 
     public function sendTransaction(array $params): TransactionResult
     {
-        $fromPrivateKey = $params['from_private_key'] ?? $params['private_key'] ?? '';
-        $from = $this->generator->privateKeyToAddress($fromPrivateKey);
-        $params['from_private_key'] = $fromPrivateKey;
-        $params['private_key'] = $fromPrivateKey;
-
-        $utxos = $this->fetchUtxos($from);
-        if (empty($utxos)) {
-            return new TransactionResult(false, null, null, "No confirmed UTXOs found for address {$from}.");
+        $error = 'Invalid Bitcoin withdrawal amount.';
+        try {
+            if (array_key_exists('amount_sat', $params)) {
+                $raw = $params['amount_sat'];
+            } else {
+                $btc = $params['amount'] ?? null;
+                if ((! is_string($btc) && ! is_int($btc)) || ! preg_match('/^([0-9]+)(?:\.([0-9]{1,8}))?$/D', (string) $btc, $parts)) {
+                    throw new \InvalidArgumentException($error);
+                }
+                $raw = $parts[1].str_pad($parts[2] ?? '', 8, '0');
+            }
+            $amount = BitcoinTransactionBuilder::integer($raw, BitcoinTransactionBuilder::MAX_SAT, $error);
+            $rate = BitcoinTransactionBuilder::integer($params['fee_rate'] ?? $this->feeRate, 100000000, 'Invalid Bitcoin fee rate.');
+        } catch (\InvalidArgumentException $e) {
+            return new TransactionResult(false, errorMessage: $e->getMessage());
         }
 
-        $amountSat = (int) ($params['amount_sat'] ?? Decimal::toBaseUnit($params['amount'] ?? '0', 8));
-        $feeRate = (int) ($params['fee_rate'] ?? 20);
-
-        $unsignedTx = BitcoinTransactionSigner::buildUnsignedSegwitTx(
-            utxos: $utxos,
-            toAddress: $params['to'],
-            amountSat: $amountSat,
-            changeAddress: $from,
-            feeRateSatVb: $feeRate
-        );
-
-        if (! $unsignedTx) {
-            return new TransactionResult(false, null, null, 'Failed to assemble transaction. Insufficient funds or dust output.');
-        }
-
-        $signedRawHex = $this->signer->signTransaction([
-            'tx' => $unsignedTx,
-            'private_key' => $params['from_private_key'],
-        ]);
-
-        return $this->broadcastRawTransaction($signedRawHex);
+        return $this->pay($params['from_private_key'] ?? $params['private_key'] ?? '', $params['to'] ?? '', $amount, $rate);
     }
 
     public function sweep(string $fromPrivateKey, string $toAddress, ?string $tokenContract = null, ?string $amount = null): TransactionResult
     {
-        $from = $this->generator->privateKeyToAddress($fromPrivateKey);
-        $utxos = $this->fetchUtxos($from);
-        if (empty($utxos)) {
-            return new TransactionResult(false, null, null, "No UTXOs available to sweep for {$from}.");
+        return $this->pay($fromPrivateKey, $toAddress, null, $this->feeRate);
+    }
+
+    private function pay(mixed $key, mixed $to, ?int $amount, int $rate): TransactionResult
+    {
+        try {
+            $script = BitcoinTransactionBuilder::script(is_string($to) ? $to : '');
+            if ($amount !== null) {
+                BitcoinTransactionBuilder::checkAmount($amount, $script, $this->dustRelayRate);
+            }
+        } catch (\InvalidArgumentException $e) {
+            return new TransactionResult(false, errorMessage: $e->getMessage());
         }
 
-        $totalInputSat = array_sum(array_column($utxos, 'value'));
-        $estimatedVSize = (count($utxos) * 68) + (1 * 31) + 11;
-        $feeSat = $estimatedVSize * 20;
-
-        $sweepableSat = $totalInputSat - $feeSat;
-        if ($sweepableSat <= 546) {
-            return new TransactionResult(false, null, null, 'UTXO balance too low to cover mining fees.');
+        try {
+            if (! is_string($key) || ! preg_match('/^(?:0x)?([0-9a-f]{1,64})$/iD', $key, $matches)
+                || trim($matches[1], '0') === '' || gmp_cmp(gmp_init($matches[1], 16), gmp_init(Secp256k1::N_HEX, 16)) >= 0) {
+                return new TransactionResult(false, errorMessage: 'Bitcoin transaction signing failed: invalid sender key.');
+            }
+            $key = $matches[1];
+            $from = $this->generator->privateKeyToAddress($key);
+        } catch (\Throwable) {
+            return new TransactionResult(false, errorMessage: 'Bitcoin transaction signing failed: invalid sender key.');
         }
-
-        return $this->sendTransaction([
-            'from_private_key' => $fromPrivateKey,
-            'to' => $toAddress,
-            'amount_sat' => $sweepableSat,
-            'fee_rate' => 20,
-        ]);
+        try {
+            $utxos = $this->fetchUtxos($from);
+        } catch (\Throwable) {
+            return new TransactionResult(false, errorMessage: 'Bitcoin RPC failed while fetching UTXOs.');
+        }
+        try {
+            $tx = BitcoinTransactionBuilder::build($utxos, $to, $from, $amount, $rate, $this->dustRelayRate);
+        } catch (\InvalidArgumentException $e) {
+            return new TransactionResult(false, errorMessage: $e->getMessage());
+        }
+        try {
+            $signed = $this->signer->signTransaction(['tx' => $tx, 'private_key' => $key]);
+        } catch (\Throwable) {
+            return new TransactionResult(false, errorMessage: 'Bitcoin transaction signing failed.');
+        }
+        try {
+            return $this->broadcastRawTransaction($signed);
+        } catch (\Throwable) {
+            return new TransactionResult(false, rawSignedHex: $signed, errorMessage: 'Bitcoin broadcast failed. Check transaction status before retrying.');
+        }
     }
 
     public function estimateTokenTransferGasCost(?string $tokenContract = null): string
@@ -193,7 +187,7 @@ class BitcoinDriver implements NetworkDriverInterface
                 ]);
 
                 $txid = trim((string) $res->getBody());
-                if (! empty($txid) && ! str_contains($txid, 'error')) {
+                if (preg_match('/^[a-f0-9]{64}$/iD', $txid)) {
                     return new TransactionResult(
                         success: true,
                         txHash: $txid,

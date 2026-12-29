@@ -3,7 +3,6 @@
 namespace BlockchainSdk\Drivers\Bitcoin;
 
 use BlockchainSdk\Contracts\TransactionSignerInterface;
-use BlockchainSdk\Crypto\Bech32;
 use BlockchainSdk\Crypto\Secp256k1;
 
 class BitcoinTransactionSigner implements TransactionSignerInterface
@@ -41,113 +40,20 @@ class BitcoinTransactionSigner implements TransactionSignerInterface
         string $changeAddress,
         int $feeRateSatVb = 20
     ): ?array {
-        $scriptPubKeyDest = self::addressToScriptPubKey($toAddress);
-        $scriptPubKeyChange = self::addressToScriptPubKey($changeAddress);
-
-        if (! $scriptPubKeyDest) {
+        try {
+            return BitcoinTransactionBuilder::build($utxos, $toAddress, $changeAddress, $amountSat, $feeRateSatVb);
+        } catch (\InvalidArgumentException) {
             return null;
         }
-
-        $inputs = [];
-        $totalInputSat = 0;
-        foreach ($utxos as $utxo) {
-            $inputs[] = [
-                'txid' => $utxo['txid'],
-                'vout' => (int) $utxo['vout'],
-                'sequence' => 0xFFFFFFFF,
-                'amount' => (int) $utxo['value'],
-                'scriptPubKey' => $scriptPubKeyChange,
-                'witness' => [],
-            ];
-            $totalInputSat += (int) $utxo['value'];
-            if ($totalInputSat >= $amountSat + 50000) {
-                break;
-            }
-        }
-
-        if ($totalInputSat < $amountSat) {
-            return null;
-        }
-
-        $numInputs = count($inputs);
-        $numOutputs = 2;
-        $estimatedVSize = ($numInputs * 68) + ($numOutputs * 31) + 11;
-        $feeSat = $estimatedVSize * $feeRateSatVb;
-
-        $changeSat = $totalInputSat - $amountSat - $feeSat;
-
-        $outputs = [
-            [
-                'amount' => $amountSat,
-                'scriptPubKey' => $scriptPubKeyDest,
-            ],
-        ];
-
-        if ($changeSat >= 546) {
-            $outputs[] = [
-                'amount' => $changeSat,
-                'scriptPubKey' => $scriptPubKeyChange,
-            ];
-        } else {
-            $numOutputs = 1;
-            $estimatedVSize = ($numInputs * 68) + ($numOutputs * 31) + 11;
-            $feeSat = $estimatedVSize * $feeRateSatVb;
-            $amountSat = $totalInputSat - $feeSat;
-            if ($amountSat <= 0) {
-                return null;
-            }
-            $outputs[0]['amount'] = $amountSat;
-        }
-
-        return [
-            'version' => 1,
-            'inputs' => $inputs,
-            'outputs' => $outputs,
-            'locktime' => 0,
-        ];
     }
 
     public static function addressToScriptPubKey(string $address): ?string
     {
-        if (str_starts_with($address, 'bc1q') || str_starts_with($address, 'tb1q')) {
-            $decoded = self::decodeSegwitAddress($address);
-            if ($decoded && strlen($decoded['program']) === 20) {
-                return '0014'.bin2hex($decoded['program']);
-            }
-        }
-
-        return null;
-    }
-
-    private static function decodeSegwitAddress(string $address): ?array
-    {
-        $pos = strrpos($address, '1');
-        if ($pos === false) {
+        try {
+            return BitcoinTransactionBuilder::script($address);
+        } catch (\InvalidArgumentException) {
             return null;
         }
-        $hrp = substr($address, 0, $pos);
-        $dataStr = substr($address, $pos + 1);
-        $charset = Bech32::CHARSET;
-        $data = [];
-        for ($i = 0; $i < strlen($dataStr); $i++) {
-            $val = strpos($charset, $dataStr[$i]);
-            if ($val === false) {
-                return null;
-            }
-            $data[] = $val;
-        }
-        $data = array_slice($data, 0, -6);
-        if (empty($data)) {
-            return null;
-        }
-        $version = $data[0];
-        $programBits = array_slice($data, 1);
-        $program = Bech32::convertBits($programBits, 5, 8, false);
-
-        return [
-            'version' => $version,
-            'program' => pack('C*', ...$program),
-        ];
     }
 
     private static function getWitnessSighash(array $tx, int $inputIndex): ?string
@@ -239,7 +145,7 @@ class BitcoinTransactionSigner implements TransactionSignerInterface
         return bin2hex($raw);
     }
 
-    private static function writeVarInt(int $i): string
+    public static function writeVarInt(int $i): string
     {
         if ($i < 0xFD) {
             return chr($i);
